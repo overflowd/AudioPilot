@@ -44,6 +44,14 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
                 {
                     RulesViewModel?.RefreshDevices();
                 }
+                else if (value == 1)
+                {
+                    LiveMixerViewModel?.Refresh();
+                }
+                else if (value == 2)
+                {
+                    SettingsViewModel?.RefreshFromCoordinator();
+                }
 
                 OnPropertyChanged(nameof(ActiveContent));
                 OnPropertyChanged(nameof(SelectedSectionTitle));
@@ -101,6 +109,10 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
     public string PauseButtonText => IsPaused ? "Resume" : "Pause";
 
     public RulesViewModel? RulesViewModel { get; set; }
+
+    public LiveMixerViewModel? LiveMixerViewModel { get; set; }
+
+    public SettingsViewModel? SettingsViewModel { get; set; }
 
     public object? RulesContent
     {

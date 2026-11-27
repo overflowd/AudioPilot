@@ -1,0 +1,348 @@
+<UserControl x:Class="SoundOutputInputChanger.App.Views.LiveMixerView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <UserControl.Resources>
+        <BooleanToVisibilityConverter x:Key="BoolToVisibility" />
+
+        <Style x:Key="SectionCardStyle" TargetType="Border">
+            <Setter Property="Background" Value="#0A808080" />
+            <Setter Property="BorderBrush" Value="#24808080" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="Padding" Value="16" />
+            <Setter Property="Margin" Value="0,0,0,14" />
+        </Style>
+
+        <Style x:Key="SubSectionBorderStyle" TargetType="Border">
+            <Setter Property="Background" Value="#08808080" />
+            <Setter Property="BorderBrush" Value="#1E808080" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="6" />
+            <Setter Property="Padding" Value="12" />
+            <Setter Property="Margin" Value="0,8,0,0" />
+        </Style>
+
+        <Style x:Key="FieldLabelStyle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="FontWeight" Value="Medium" />
+            <Setter Property="Opacity" Value="0.82" />
+            <Setter Property="Margin" Value="0,0,0,4" />
+        </Style>
+
+        <Style x:Key="MutedCaptionStyle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="11.5" />
+            <Setter Property="Opacity" Value="0.68" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+        </Style>
+    </UserControl.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Top Action Bar: Save Current State as Profile & Refresh -->
+        <Border Grid.Row="0" Style="{StaticResource SectionCardStyle}">
+            <StackPanel>
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <TextBlock Grid.Column="0"
+                               Text="Profile Name"
+                               FontWeight="Medium"
+                               VerticalAlignment="Center"
+                               Margin="0,0,10,0" />
+
+                    <TextBox Grid.Column="1"
+                             Text="{Binding NewProfileName, UpdateSourceTrigger=PropertyChanged}"
+                             Padding="8,5"
+                             VerticalAlignment="Center"
+                             ToolTip="Name for the captured audio profile" />
+
+                    <Button Grid.Column="2"
+                            Content="Save Current State as Profile"
+                            Command="{Binding SaveCurrentStateAsProfileCommand}"
+                            Margin="10,0,0,0"
+                            Padding="14,6"
+                            FontWeight="SemiBold"
+                            Background="#0078D4"
+                            Foreground="White"
+                            BorderBrush="#0078D4"
+                            ToolTip="Capture current output/input devices, master volumes, per-app routes, and per-app volumes as a new profile" />
+
+                    <Button Grid.Column="3"
+                            Content="Refresh"
+                            Command="{Binding RefreshCommand}"
+                            Margin="8,0,0,0"
+                            Padding="12,6"
+                            ToolTip="Reload active devices, volumes, and application sessions" />
+                </Grid>
+
+                <TextBlock Text="{Binding StatusMessage}"
+                           Margin="0,8,0,0">
+                    <TextBlock.Style>
+                        <Style TargetType="TextBlock" BasedOn="{StaticResource MutedCaptionStyle}">
+                            <Setter Property="Visibility" Value="Visible" />
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding StatusMessage}" Value="">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </TextBlock.Style>
+                </TextBlock>
+            </StackPanel>
+        </Border>
+
+        <!-- Scrollable Live Mixer Content -->
+        <ScrollViewer Grid.Row="1"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled"
+                      Padding="0,0,6,0">
+            <StackPanel>
+                <!-- Master Devices Card -->
+                <Border Style="{StaticResource SectionCardStyle}">
+                    <StackPanel>
+                        <TextBlock Text="Master Devices"
+                                   FontSize="15"
+                                   FontWeight="SemiBold"
+                                   Margin="0,0,0,4" />
+                        <TextBlock Text="Switch default Windows audio endpoints and adjust master levels in real time."
+                                   Style="{StaticResource MutedCaptionStyle}"
+                                   Margin="0,0,0,4" />
+
+                        <!-- Default Output (Render) -->
+                        <Border Style="{StaticResource SubSectionBorderStyle}">
+                            <StackPanel>
+                                <TextBlock Text="Default Output (Speakers / Headphones)"
+                                           Style="{StaticResource FieldLabelStyle}" />
+                                <ComboBox ItemsSource="{Binding RenderDevices}"
+                                          DisplayMemberPath="FriendlyName"
+                                          SelectedValuePath="Id"
+                                          SelectedValue="{Binding SelectedDefaultRenderId, Mode=TwoWay}"
+                                          Padding="8,5"
+                                          Margin="0,0,0,10" />
+
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="48" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <TextBlock Grid.Column="0"
+                                               Text="Volume"
+                                               VerticalAlignment="Center"
+                                               Opacity="0.8"
+                                               Margin="0,0,12,0" />
+                                    <Slider Grid.Column="1"
+                                            Minimum="0"
+                                            Maximum="100"
+                                            TickFrequency="1"
+                                            IsSnapToTickEnabled="True"
+                                            Value="{Binding MasterRenderVolume, Mode=TwoWay}"
+                                            VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="2"
+                                               Text="{Binding MasterRenderVolumeLabel}"
+                                               HorizontalAlignment="Right"
+                                               VerticalAlignment="Center"
+                                               FontWeight="SemiBold" />
+                                    <CheckBox Grid.Column="3"
+                                              Content="Mute"
+                                              IsChecked="{Binding MasterRenderMute, Mode=TwoWay}"
+                                              VerticalAlignment="Center"
+                                              Margin="14,0,0,0" />
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Default Input (Capture) -->
+                        <Border Style="{StaticResource SubSectionBorderStyle}">
+                            <StackPanel>
+                                <TextBlock Text="Default Input (Microphone)"
+                                           Style="{StaticResource FieldLabelStyle}" />
+                                <ComboBox ItemsSource="{Binding CaptureDevices}"
+                                          DisplayMemberPath="FriendlyName"
+                                          SelectedValuePath="Id"
+                                          SelectedValue="{Binding SelectedDefaultCaptureId, Mode=TwoWay}"
+                                          Padding="8,5"
+                                          Margin="0,0,0,10" />
+
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="48" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <TextBlock Grid.Column="0"
+                                               Text="Volume"
+                                               VerticalAlignment="Center"
+                                               Opacity="0.8"
+                                               Margin="0,0,12,0" />
+                                    <Slider Grid.Column="1"
+                                            Minimum="0"
+                                            Maximum="100"
+                                            TickFrequency="1"
+                                            IsSnapToTickEnabled="True"
+                                            Value="{Binding MasterCaptureVolume, Mode=TwoWay}"
+                                            VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="2"
+                                               Text="{Binding MasterCaptureVolumeLabel}"
+                                               HorizontalAlignment="Right"
+                                               VerticalAlignment="Center"
+                                               FontWeight="SemiBold" />
+                                    <CheckBox Grid.Column="3"
+                                              Content="Mute"
+                                              IsChecked="{Binding MasterCaptureMute, Mode=TwoWay}"
+                                              VerticalAlignment="Center"
+                                              Margin="14,0,0,0" />
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </Border>
+
+                <!-- Active Application Sessions Card -->
+                <Border Style="{StaticResource SectionCardStyle}">
+                    <StackPanel>
+                        <TextBlock Text="Active Application Sessions"
+                                   FontSize="15"
+                                   FontWeight="SemiBold"
+                                   Margin="0,0,0,4" />
+                        <TextBlock Text="Adjust individual application volumes or override per-app output and input devices."
+                                   Style="{StaticResource MutedCaptionStyle}"
+                                   Margin="0,0,0,8" />
+
+                        <TextBlock Text="No active audio sessions detected. Start playing audio in an application or click Refresh.">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock" BasedOn="{StaticResource MutedCaptionStyle}">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding HasActiveSessions}" Value="False">
+                                            <Setter Property="Visibility" Value="Visible" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+
+                        <ItemsControl ItemsSource="{Binding ActiveSessions}"
+                                      Visibility="{Binding HasActiveSessions, Converter={StaticResource BoolToVisibility}}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Border Background="#0C808080"
+                                            BorderBrush="#1E808080"
+                                            BorderThickness="1"
+                                            CornerRadius="6"
+                                            Padding="12"
+                                            Margin="0,0,0,8">
+                                        <StackPanel>
+                                            <!-- Session Header -->
+                                            <DockPanel LastChildFill="True" Margin="0,0,0,8">
+                                                <Border DockPanel.Dock="Right"
+                                                        Background="#180078D4"
+                                                        BorderBrush="#440078D4"
+                                                        BorderThickness="1"
+                                                        CornerRadius="4"
+                                                        Padding="6,1"
+                                                        VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding FlowLabel}"
+                                                               FontSize="10.5"
+                                                               FontWeight="Medium" />
+                                                </Border>
+
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding DisplayName}"
+                                                               FontSize="13.5"
+                                                               FontWeight="SemiBold"
+                                                               VerticalAlignment="Center" />
+                                                    <TextBlock Text="{Binding ExeName}"
+                                                               FontFamily="Consolas"
+                                                               FontSize="11.5"
+                                                               Opacity="0.7"
+                                                               VerticalAlignment="Center"
+                                                               Margin="8,0,0,0" />
+                                                </StackPanel>
+                                            </DockPanel>
+
+                                            <!-- Volume Slider & Mute -->
+                                            <Grid Margin="0,0,0,10">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="48" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+
+                                                <Slider Grid.Column="0"
+                                                        Minimum="0"
+                                                        Maximum="100"
+                                                        TickFrequency="1"
+                                                        IsSnapToTickEnabled="True"
+                                                        Value="{Binding VolumePercent, Mode=TwoWay}"
+                                                        VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="1"
+                                                           Text="{Binding VolumeLabel}"
+                                                           HorizontalAlignment="Right"
+                                                           VerticalAlignment="Center"
+                                                           FontWeight="SemiBold" />
+                                                <CheckBox Grid.Column="2"
+                                                          Content="Mute"
+                                                          IsChecked="{Binding Mute, Mode=TwoWay}"
+                                                          VerticalAlignment="Center"
+                                                          Margin="14,0,0,0" />
+                                            </Grid>
+
+                                            <!-- Per-App Device Routing Dropdowns -->
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="12" />
+                                                    <ColumnDefinition Width="*" />
+                                                </Grid.ColumnDefinitions>
+
+                                                <StackPanel Grid.Column="0">
+                                                    <TextBlock Text="Output Routing"
+                                                               FontSize="11"
+                                                               Opacity="0.72"
+                                                               Margin="0,0,0,3" />
+                                                    <ComboBox ItemsSource="{Binding DataContext.RenderRoutingOptions, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                              DisplayMemberPath="DisplayName"
+                                                              SelectedValuePath="SelectionKey"
+                                                              SelectedValue="{Binding SelectedRenderDeviceKey, Mode=TwoWay}"
+                                                              IsEnabled="{Binding CanRouteApp}"
+                                                              Padding="6,4" />
+                                                </StackPanel>
+
+                                                <StackPanel Grid.Column="2">
+                                                    <TextBlock Text="Input Routing"
+                                                               FontSize="11"
+                                                               Opacity="0.72"
+                                                               Margin="0,0,0,3" />
+                                                    <ComboBox ItemsSource="{Binding DataContext.CaptureRoutingOptions, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                              DisplayMemberPath="DisplayName"
+                                                              SelectedValuePath="SelectionKey"
+                                                              SelectedValue="{Binding SelectedCaptureDeviceKey, Mode=TwoWay}"
+                                                              IsEnabled="{Binding CanRouteApp}"
+                                                              Padding="6,4" />
+                                                </StackPanel>
+                                            </Grid>
+                                        </StackPanel>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</UserControl>

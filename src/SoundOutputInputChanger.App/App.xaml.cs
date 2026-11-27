@@ -23,6 +23,8 @@ public partial class App : System.Windows.Application
     private INotificationService? _notificationService;
     private TrayIconService? _trayIconService;
     private RulesViewModel? _rulesViewModel;
+    private LiveMixerViewModel? _liveMixerViewModel;
+    private SettingsViewModel? _settingsViewModel;
     private MainWindowViewModel? _mainWindowViewModel;
     private MainWindow? _mainWindow;
 
@@ -31,6 +33,8 @@ public partial class App : System.Windows.Application
 
     internal IStartupService? StartupService => _startupService;
     internal RulesViewModel? RulesViewModel => _rulesViewModel;
+    internal LiveMixerViewModel? LiveMixerViewModel => _liveMixerViewModel;
+    internal SettingsViewModel? SettingsViewModel => _settingsViewModel;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -75,10 +79,31 @@ public partial class App : System.Windows.Application
                 () => _processResolver.GetRunningVisibleApps());
             var rulesView = new RulesView(_rulesViewModel);
 
+            _settingsViewModel = new SettingsViewModel(
+                _coordinator,
+                _activityLog,
+                _startupService,
+                () => _rulesViewModel?.RefreshFromCoordinator());
+            var settingsView = new SettingsView(_settingsViewModel);
+
+            _liveMixerViewModel = new LiveMixerViewModel(
+                _coordinator,
+                _audioBackend,
+                () =>
+                {
+                    _rulesViewModel?.RefreshFromCoordinator();
+                    _settingsViewModel?.RefreshFromCoordinator();
+                });
+            var liveMixerView = new LiveMixerView(_liveMixerViewModel);
+
             _mainWindowViewModel = new MainWindowViewModel(_coordinator)
             {
                 RulesViewModel = _rulesViewModel,
-                RulesContent = rulesView
+                LiveMixerViewModel = _liveMixerViewModel,
+                SettingsViewModel = _settingsViewModel,
+                RulesContent = rulesView,
+                LiveMixerContent = liveMixerView,
+                SettingsContent = settingsView
             };
             _mainWindow = new MainWindow(
                 _mainWindowViewModel,
@@ -169,6 +194,13 @@ public partial class App : System.Windows.Application
 
         _mainWindowViewModel?.Dispose();
         _mainWindowViewModel = null;
+
+        _liveMixerViewModel?.Dispose();
+        _liveMixerViewModel = null;
+
+        _settingsViewModel?.Dispose();
+        _settingsViewModel = null;
+
         _rulesViewModel = null;
 
         _trayIconService?.Dispose();

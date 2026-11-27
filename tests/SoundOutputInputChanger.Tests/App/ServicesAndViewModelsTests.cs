@@ -55,6 +55,20 @@ public class ServicesAndViewModelsTests
         }
     }
 
+    private sealed class StubStartupService : IStartupService
+    {
+        public bool Enabled { get; private set; }
+        public List<bool> SetEnabledCalls { get; } = [];
+
+        public bool IsEnabled() => Enabled;
+
+        public void SetEnabled(bool enabled)
+        {
+            Enabled = enabled;
+            SetEnabledCalls.Add(enabled);
+        }
+    }
+
     [Fact]
     public void MainWindowViewModel_StatusBadge_ReflectsAutoLockedAndPausedStates()
     {
@@ -557,5 +571,333 @@ public class ServicesAndViewModelsTests
         Assert.Contains(nameof(RuleListItemViewModel.Name), notifiedProps);
         Assert.Contains(nameof(RuleListItemViewModel.ProfileName), notifiedProps);
         Assert.Contains(nameof(RuleListItemViewModel.Enabled), notifiedProps);
+    }
+
+    [Fact]
+    public void LiveMixerViewModel_SaveCurrentStateAsProfile_CapturesDevicesRoutesAndVolumes()
+    {
+        var defaultProfile = new AudioProfile { Name = "Default" };
+        var config = new AppConfig(
+            [defaultProfile],
+            [],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            []);
+
+        var backend = new FakeAudioBackend();
+        backend.AddDevice(new AudioDeviceInfo("dev-headset", "Headset", AudioFlow.Render, IsActive: true));
+        backend.AddDevice(new AudioDeviceInfo("dev-speakers", "Speakers", AudioFlow.Render, IsActive: true));
+        backend.AddDevice(new AudioDeviceInfo("dev-mic", "USB Mic", AudioFlow.Capture, IsActive: true));
+        backend.SetInitialDefaultDeviceAllRoles(AudioFlow.Render, "dev-headset");
+        backend.SetInitialDefaultDeviceAllRoles(AudioFlow.Capture, "dev-mic");
+        backend.SetInitialMasterVolume(AudioFlow.Render, 75, mute: false);
+        backend.SetInitialMasterVolume(AudioFlow.Capture, 85, mute: false);
+
+        backend.AddSession(new AudioSessionInfo(
+            "sess-system",
+            0,
+            "system",
+            "System Sounds",
+            AudioFlow.Render,
+            "dev-headset",
+            IsActive: true,
+            VolumePercent: 100,
+            Mute: false));
+        backend.AddSession(new AudioSessionInfo(
+            "sess-spotify",
+            4242,
+            "spotify.exe",
+            "Spotify",
+            AudioFlow.Render,
+            "dev-speakers",
+            IsActive: true,
+            VolumePercent: 40,
+            Mute: false));
+        backend.SetInitialAppDefaultEndpoint(4242, AudioFlow.Render, AudioRole.Multimedia, "dev-speakers");
+
+        var configStore = new InMemoryConfigStore(config);
+        var fgMonitor = new StubForegroundMonitor();
+        var procMonitor = new StubProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        var profilesChangedInvoked = false;
+        using var vm = new LiveMixerViewModel(coordinator, backend, () => profilesChangedInvoked = true);
+
+        var saved = vm.SaveCurrentStateAsProfile("Work");
+
+        Assert.True(profilesChangedInvoked);
+        Assert.Equal("Work", saved.Name);
+
+        var persistedProfile = Assert.Single(coordinator.Config.Profiles, p => p.Name == "Work");
+        Assert.Equal(DeviceTargetMode.SetDevice, persistedProfile.DefaultRenderTarget.Mode);
+        Assert.Equal(RoleScope.Both, persistedProfile.DefaultRenderTarget.Scope);
+        var renderFallback = Assert.Single(persistedProfile.DefaultRenderTarget.PrimaryDevices);
+        Assert.Equal("dev-headset", renderFallback.DeviceId);
+        Assert.Equal("Headset", renderFallback.FriendlyName);
+
+        Assert.Equal(DeviceTargetMode.SetDevice, persistedProfile.DefaultCaptureTarget.Mode);
+        Assert.Equal(RoleScope.Both, persistedProfile.DefaultCaptureTarget.Scope);
+        var captureFallback = Assert.Single(persistedProfile.DefaultCaptureTarget.PrimaryDevices);
+        Assert.Equal("dev-mic", captureFallback.DeviceId);
+        Assert.Equal("USB Mic", captureFallback.FriendlyName);
+
+        Assert.Equal(75, persistedProfile.MasterRenderVolume);
+        Assert.Equal(false, persistedProfile.MasterRenderMute);
+
+        var route = Assert.Single(persistedProfile.AppDeviceRoutes);
+        Assert.Equal("spotify.exe", route.ExeName);
+        var routeRender = Assert.Single(route.RenderFallbackDevices);
+        Assert.Equal("dev-speakers", routeRender.DeviceId);
+        Assert.Equal("Speakers", routeRender.FriendlyName);
+
+        var volRule = Assert.Single(persistedProfile.AppVolumeRules);
+        Assert.Equal("spotify.exe", volRule.ExeName);
+        Assert.Equal(40, volRule.VolumePercent);
+        Assert.False(volRule.Mute);
+    }
+
+    [Fact]
+    public void LiveMixerViewModel_SliderChange_CallsAudioBackendSetSessionVolume()
+    {
+        var defaultProfile = new AudioProfile { Name = "Default" };
+        var config = new AppConfig(
+            [defaultProfile],
+            [],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            []);
+
+        var backend = new FakeAudioBackend();
+        backend.AddDevice(new AudioDeviceInfo("dev-speakers", "Speakers", AudioFlow.Render, IsActive: true));
+        backend.SetInitialDefaultDeviceAllRoles(AudioFlow.Render, "dev-speakers");
+        backend.AddSession(new AudioSessionInfo(
+            "sess-chrome",
+            2002,
+            "chrome.exe",
+            "Google Chrome",
+            AudioFlow.Render,
+            "dev-speakers",
+            IsActive: true,
+            VolumePercent: 80,
+            Mute: false));
+
+        var configStore = new InMemoryConfigStore(config);
+        var fgMonitor = new StubForegroundMonitor();
+        var procMonitor = new StubProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        using var vm = new LiveMixerViewModel(coordinator, backend);
+        backend.ClearCallHistory();
+
+        var sessionVm = Assert.Single(vm.ActiveSessions);
+        sessionVm.VolumePercent = 30;
+        sessionVm.Mute = true;
+
+        Assert.Equal(2, backend.SetSessionVolumeCalls.Count);
+        Assert.Equal(("sess-chrome", 30, null), backend.SetSessionVolumeCalls[0]);
+        Assert.Equal(("sess-chrome", null, true), backend.SetSessionVolumeCalls[1]);
+    }
+
+    [Fact]
+    public void LiveMixerViewModel_ExternalVolumeUpdate_UpdatesSliderWithoutEchoingBackToBackend()
+    {
+        var defaultProfile = new AudioProfile { Name = "Default" };
+        var config = new AppConfig(
+            [defaultProfile],
+            [],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            []);
+
+        var backend = new FakeAudioBackend();
+        backend.AddDevice(new AudioDeviceInfo("dev-speakers", "Speakers", AudioFlow.Render, IsActive: true));
+        backend.SetInitialDefaultDeviceAllRoles(AudioFlow.Render, "dev-speakers");
+        backend.AddSession(new AudioSessionInfo(
+            "sess-discord",
+            3003,
+            "discord.exe",
+            "Discord",
+            AudioFlow.Render,
+            "dev-speakers",
+            IsActive: true,
+            VolumePercent: 90,
+            Mute: false));
+
+        var configStore = new InMemoryConfigStore(config);
+        var fgMonitor = new StubForegroundMonitor();
+        var procMonitor = new StubProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        using var vm = new LiveMixerViewModel(coordinator, backend);
+        backend.ClearCallHistory();
+
+        var sessionVm = Assert.Single(vm.ActiveSessions);
+        backend.RaiseExternalSessionVolumeChanged("sess-discord", 3003, "discord.exe", 55, mute: true);
+
+        Assert.Equal(55, sessionVm.VolumePercent);
+        Assert.True(sessionVm.Mute);
+        Assert.Empty(backend.SetSessionVolumeCalls);
+    }
+
+    [Fact]
+    public void SettingsViewModel_ToggleStartWithWindows_UpdatesRegistryServiceAndPersistsConfig()
+    {
+        var defaultProfile = new AudioProfile { Name = "Default" };
+        var config = new AppConfig(
+            [defaultProfile],
+            [],
+            new AppSettings { DefaultProfileId = defaultProfile.Id, StartWithWindows = false },
+            []);
+
+        var backend = new FakeAudioBackend();
+        var configStore = new InMemoryConfigStore(config);
+        var fgMonitor = new StubForegroundMonitor();
+        var procMonitor = new StubProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+        var startupService = new StubStartupService();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        using var vm = new SettingsViewModel(coordinator, log, startupService);
+        Assert.False(vm.StartWithWindows);
+
+        vm.StartWithWindows = true;
+
+        Assert.True(vm.StartWithWindows);
+        Assert.Equal([true], startupService.SetEnabledCalls);
+        Assert.True(coordinator.Config.Settings.StartWithWindows);
+        Assert.True(configStore.Load().Settings.StartWithWindows);
+    }
+
+    [Fact]
+    public void SettingsViewModel_ClearLog_ClearsActivityLogAndCollection()
+    {
+        var defaultProfile = new AudioProfile { Name = "Default" };
+        var config = new AppConfig(
+            [defaultProfile],
+            [],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            []);
+
+        var backend = new FakeAudioBackend();
+        var configStore = new InMemoryConfigStore(config);
+        var fgMonitor = new StubForegroundMonitor();
+        var procMonitor = new StubProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+        var startupService = new StubStartupService();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        using var vm = new SettingsViewModel(coordinator, log, startupService);
+
+        log.Info("Switched to Gaming profile.");
+        log.Warn("Headset disconnected; falling back to Speakers.");
+
+        Assert.True(vm.LogEntries.Count >= 2);
+        Assert.True(log.Entries.Count >= 2);
+
+        vm.ClearLogCommand.Execute(null);
+
+        Assert.Empty(log.Entries);
+        Assert.Empty(vm.LogEntries);
+    }
+
+    [Fact]
+    public void LiveMixerAndSettingsViewModels_Refresh_SuppressesComboBoxResetCorruption()
+    {
+        var defaultProfile = new AudioProfile { Name = "Default" };
+        var workProfile = new AudioProfile { Name = "Work" };
+        var config = new AppConfig(
+            [defaultProfile, workProfile],
+            [],
+            new AppSettings { DefaultProfileId = workProfile.Id },
+            []);
+
+        var backend = new FakeAudioBackend();
+        backend.AddDevice(new AudioDeviceInfo("dev-headset", "Headset", AudioFlow.Render, IsActive: true));
+        backend.AddDevice(new AudioDeviceInfo("dev-mic", "USB Mic", AudioFlow.Capture, IsActive: true));
+        backend.SetInitialDefaultDeviceAllRoles(AudioFlow.Render, "dev-headset");
+        backend.SetInitialDefaultDeviceAllRoles(AudioFlow.Capture, "dev-mic");
+        backend.AddSession(new AudioSessionInfo(
+            "sess-app",
+            1234,
+            "app.exe",
+            "My App",
+            AudioFlow.Render,
+            "dev-headset",
+            IsActive: true,
+            VolumePercent: 60,
+            Mute: false));
+        backend.SetInitialAppDefaultEndpoint(1234, AudioFlow.Render, AudioRole.Multimedia, "dev-headset");
+
+        var configStore = new InMemoryConfigStore(config);
+        var fgMonitor = new StubForegroundMonitor();
+        var procMonitor = new StubProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+        var startupService = new StubStartupService();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        using var mixerVm = new LiveMixerViewModel(coordinator, backend);
+        using var settingsVm = new SettingsViewModel(coordinator, log, startupService);
+        backend.ClearCallHistory();
+
+        var sessionVm = Assert.Single(mixerVm.ActiveSessions);
+        mixerVm.RenderDevices.CollectionChanged += (_, args) =>
+        {
+            if (args.Action == NotifyCollectionChangedAction.Reset)
+            {
+                mixerVm.SelectedDefaultRenderId = null;
+            }
+        };
+        mixerVm.CaptureDevices.CollectionChanged += (_, args) =>
+        {
+            if (args.Action == NotifyCollectionChangedAction.Reset)
+            {
+                mixerVm.SelectedDefaultCaptureId = null;
+            }
+        };
+        mixerVm.RenderRoutingOptions.CollectionChanged += (_, args) =>
+        {
+            if (args.Action == NotifyCollectionChangedAction.Reset)
+            {
+                sessionVm.AssignedRenderDeviceId = null;
+                sessionVm.SelectedRenderDeviceKey = null!;
+            }
+        };
+        settingsVm.AvailableProfiles.CollectionChanged += (_, args) =>
+        {
+            if (args.Action == NotifyCollectionChangedAction.Reset)
+            {
+                settingsVm.DefaultProfileId = Guid.Empty;
+            }
+        };
+
+        mixerVm.Refresh();
+        settingsVm.RefreshFromCoordinator();
+
+        Assert.Equal("dev-headset", mixerVm.SelectedDefaultRenderId);
+        Assert.Equal("dev-mic", mixerVm.SelectedDefaultCaptureId);
+        Assert.Empty(backend.SetDefaultDeviceCalls);
+        Assert.Empty(backend.SetAppDefaultEndpointCalls);
+        Assert.Empty(backend.SetMasterVolumeCalls);
+        Assert.Empty(backend.SetSessionVolumeCalls);
+        Assert.Equal(workProfile.Id, settingsVm.DefaultProfileId);
+        Assert.Equal(workProfile.Id, coordinator.Config.Settings.DefaultProfileId);
     }
 }
