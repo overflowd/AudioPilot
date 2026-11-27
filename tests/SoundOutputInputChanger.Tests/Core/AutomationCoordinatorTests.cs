@@ -68,6 +68,7 @@ public class AutomationCoordinatorTests
     {
         private HashSet<string> _runningExes = new(StringComparer.OrdinalIgnoreCase);
 
+        public Exception? StartException { get; set; }
         public int StartCount { get; private set; }
         public int StopCount { get; private set; }
         public bool IsRunning { get; private set; }
@@ -77,6 +78,11 @@ public class AutomationCoordinatorTests
         public void Start()
         {
             StartCount++;
+            if (StartException is not null)
+            {
+                throw StartException;
+            }
+
             IsRunning = true;
         }
 
@@ -98,6 +104,75 @@ public class AutomationCoordinatorTests
             SetRunningExes(exes);
             RunningExesChanged?.Invoke(this, _runningExes);
         }
+    }
+
+    private sealed class FaultInjectingAudioBackend : IAudioBackend
+    {
+        private readonly FakeAudioBackend _inner;
+
+        public FaultInjectingAudioBackend(FakeAudioBackend inner)
+        {
+            _inner = inner;
+        }
+
+        public Exception? GetAudioSessionsException { get; set; }
+
+        public event EventHandler<ExternalDeviceChangeEventArgs>? ExternalDefaultDeviceChanged
+        {
+            add => _inner.ExternalDefaultDeviceChanged += value;
+            remove => _inner.ExternalDefaultDeviceChanged -= value;
+        }
+
+        public event EventHandler<DeviceTopologyEventArgs>? DeviceTopologyChanged
+        {
+            add => _inner.DeviceTopologyChanged += value;
+            remove => _inner.DeviceTopologyChanged -= value;
+        }
+
+        public event EventHandler<AudioSessionInfo>? SessionCreated
+        {
+            add => _inner.SessionCreated += value;
+            remove => _inner.SessionCreated -= value;
+        }
+
+        public event EventHandler<AudioSessionStateEventArgs>? SessionStateChanged
+        {
+            add => _inner.SessionStateChanged += value;
+            remove => _inner.SessionStateChanged -= value;
+        }
+
+        public event EventHandler<ExternalSessionVolumeEventArgs>? ExternalSessionVolumeChanged
+        {
+            add => _inner.ExternalSessionVolumeChanged += value;
+            remove => _inner.ExternalSessionVolumeChanged -= value;
+        }
+
+        public event EventHandler<ExternalMasterVolumeEventArgs>? ExternalMasterVolumeChanged
+        {
+            add => _inner.ExternalMasterVolumeChanged += value;
+            remove => _inner.ExternalMasterVolumeChanged -= value;
+        }
+
+        public IReadOnlyList<AudioDeviceInfo> GetDevices(AudioFlow flow) => _inner.GetDevices(flow);
+        public string? GetDefaultDeviceId(AudioFlow flow, AudioRole role) => _inner.GetDefaultDeviceId(flow, role);
+        public void SetDefaultDevice(string deviceId, AudioRole role) => _inner.SetDefaultDevice(deviceId, role);
+        public (int VolumePercent, bool Mute)? GetMasterVolume(AudioFlow flow) => _inner.GetMasterVolume(flow);
+        public void SetMasterVolume(AudioFlow flow, int? volumePercent, bool? mute) => _inner.SetMasterVolume(flow, volumePercent, mute);
+
+        public IReadOnlyList<AudioSessionInfo> GetAudioSessions()
+        {
+            if (GetAudioSessionsException is not null)
+            {
+                throw GetAudioSessionsException;
+            }
+
+            return _inner.GetAudioSessions();
+        }
+
+        public void SetSessionVolume(string sessionInstanceId, int? volumePercent, bool? mute) => _inner.SetSessionVolume(sessionInstanceId, volumePercent, mute);
+        public string? GetAppDefaultEndpoint(int processId, AudioFlow flow, AudioRole role) => _inner.GetAppDefaultEndpoint(processId, flow, role);
+        public void SetAppDefaultEndpoint(int processId, AudioFlow flow, AudioRole role, string? deviceId) => _inner.SetAppDefaultEndpoint(processId, flow, role, deviceId);
+        public LiveAudioState CaptureLiveState() => _inner.CaptureLiveState();
     }
 
     private static FakeAudioBackend CreateStandardBackend()
@@ -750,5 +825,119 @@ public class AutomationCoordinatorTests
 
         Assert.Empty(backend.SetDefaultDeviceCalls);
         Assert.Equal("dev-monitor", backend.GetDefaultDeviceId(AudioFlow.Render, AudioRole.Multimedia));
+    }
+
+    [Fact]
+    public void TransientGetAudioSessionsFailure_PreservesActiveAudioRuleAndDoesNotRevertToIdle()
+    {
+        var defaultProfile = CreateDefaultProfile();
+        var meetingProfile = CreateMeetingProfile();
+        var zoomRule = new AutomationRule(
+            Guid.NewGuid(),
+            "Zoom Meeting",
+            enabled: true,
+            priorityOrder: 0,
+            targetExeName: "zoom.exe",
+            triggerMode: TriggerMode.ActiveAudioSession,
+            profileId: meetingProfile.Id);
+
+        var config = new AppConfig(
+            [defaultProfile, meetingProfile],
+            [zoomRule],
+            new AppSettings { DefaultProfileId = defaultProfile.Id, RevertMode = RevertMode.DefaultProfile },
+            []);
+
+        var configStore = new FakeConfigStore(config);
+        var innerBackend = CreateStandardBackend();
+        innerBackend.AddSession(new AudioSessionInfo("sess-zoom", 1001, "zoom.exe", "Zoom", AudioFlow.Render, "dev-speakers", IsActive: true, VolumePercent: 100, Mute: false));
+        var backend = new FaultInjectingAudioBackend(innerBackend);
+
+        var fgMonitor = new FakeForegroundWindowMonitor();
+        var procMonitor = new FakeProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        Assert.Equal(meetingProfile.Id, coordinator.CurrentDecision.ProfileId);
+        Assert.Equal("dev-headset", innerBackend.GetDefaultDeviceId(AudioFlow.Render, AudioRole.Multimedia));
+
+        innerBackend.ClearCallHistory();
+
+        // Simulate transient COM/WASAPI failure during session enumeration
+        backend.GetAudioSessionsException = new System.Runtime.InteropServices.COMException("AUDCLNT_E_DEVICE_INVALIDATED", unchecked((int)0x88890004));
+        innerBackend.RaiseSessionStateChanged("sess-other", 2001, "spotify.exe", AudioFlow.Render, isActive: false, updateState: false);
+
+        // Active Meeting rule must stay active instead of spuriously reverting to Idle
+        Assert.Equal(meetingProfile.Id, coordinator.CurrentDecision.ProfileId);
+        Assert.Equal(zoomRule.Id, coordinator.CurrentDecision.RuleId);
+        Assert.Empty(innerBackend.SetDefaultDeviceCalls);
+        Assert.Contains(log.Entries, e => e.Level == ActivityLogLevel.Warning);
+    }
+
+    [Fact]
+    public void Start_WhenMonitorStartThrows_RollsBackStartedMonitorsAndUnsubscribesEvents()
+    {
+        var defaultProfile = CreateDefaultProfile();
+        var gamingProfile = CreateGamingProfile();
+        var processRule = new AutomationRule(
+            Guid.NewGuid(),
+            "Valorant Running",
+            enabled: true,
+            priorityOrder: 0,
+            targetExeName: "valorant.exe",
+            triggerMode: TriggerMode.ProcessRunning,
+            profileId: gamingProfile.Id);
+        var fgRule = new AutomationRule(
+            Guid.NewGuid(),
+            "Game Foreground",
+            enabled: true,
+            priorityOrder: 1,
+            targetExeName: "game.exe",
+            triggerMode: TriggerMode.ForegroundWindow,
+            profileId: gamingProfile.Id);
+
+        var config = new AppConfig(
+            [defaultProfile, gamingProfile],
+            [processRule, fgRule],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            []);
+
+        var configStore = new FakeConfigStore(config);
+        var backend = CreateStandardBackend();
+        var fgMonitor = new FakeForegroundWindowMonitor();
+        var procMonitor = new FakeProcessMonitor
+        {
+            StartException = new InvalidOperationException("Process monitor failed to start")
+        };
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+
+        Assert.Throws<InvalidOperationException>(() => coordinator.Start());
+
+        // Foreground monitor that was already started must be stopped
+        Assert.Equal(1, fgMonitor.StartCount);
+        Assert.Equal(1, fgMonitor.StopCount);
+        Assert.False(fgMonitor.IsRunning);
+        Assert.False(procMonitor.IsRunning);
+
+        // Events must be unsubscribed so subsequent monitor/backend events have no effect
+        fgMonitor.RaiseForegroundExeChanged("game.exe");
+        Assert.Equal(0, debounce.ScheduleCount);
+
+        procMonitor.RaiseRunningExesChanged("valorant.exe");
+        Assert.Equal(RuleDecision.Idle, coordinator.CurrentDecision);
+        Assert.Empty(backend.SetDefaultDeviceCalls);
+
+        // Coordinator can still start cleanly once the transient failure is resolved
+        procMonitor.StartException = null;
+        coordinator.Start();
+
+        Assert.True(fgMonitor.IsRunning);
+        Assert.True(procMonitor.IsRunning);
+        Assert.Equal(gamingProfile.Id, coordinator.CurrentDecision.ProfileId);
     }
 }

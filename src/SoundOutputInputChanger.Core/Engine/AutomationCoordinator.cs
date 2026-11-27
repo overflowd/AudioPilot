@@ -119,27 +119,73 @@ public sealed class AutomationCoordinator : IDisposable
                 _configLoaded = true;
             }
 
-            SubscribeEventsLocked();
+            var subscribed = false;
+            var foregroundStarted = false;
 
-            _foregroundMonitor.Start();
-
-            if (NeedsProcessMonitor(_config))
+            try
             {
-                _processMonitor.Start();
-                _processMonitorRunning = true;
-                _triggerState.UpdateRunningExes(SafeGetRunningExes());
+                SubscribeEventsLocked();
+                subscribed = true;
+
+                _foregroundMonitor.Start();
+                foregroundStarted = true;
+
+                if (NeedsProcessMonitor(_config))
+                {
+                    _processMonitor.Start();
+                    _processMonitorRunning = true;
+                    _triggerState.UpdateRunningExes(SafeGetRunningExes());
+                }
+                else
+                {
+                    _triggerState.UpdateRunningExes([]);
+                }
+
+                _triggerState.UpdateForegroundExe(SafeGetCurrentForegroundExe());
+                RefreshActiveAudioSessionsLocked();
+
+                _isStarted = true;
+
+                EvaluateAndApplyLocked(out switchedArgs, out stateChanged);
             }
-            else
+            catch
             {
-                _triggerState.UpdateRunningExes([]);
+                _isStarted = false;
+                _debounceTimer.Cancel();
+
+                if (subscribed)
+                {
+                    UnsubscribeEventsLocked();
+                }
+
+                if (_processMonitorRunning)
+                {
+                    try
+                    {
+                        _processMonitor.Stop();
+                    }
+                    catch
+                    {
+                        // Best-effort rollback on startup failure.
+                    }
+
+                    _processMonitorRunning = false;
+                }
+
+                if (foregroundStarted)
+                {
+                    try
+                    {
+                        _foregroundMonitor.Stop();
+                    }
+                    catch
+                    {
+                        // Best-effort rollback on startup failure.
+                    }
+                }
+
+                throw;
             }
-
-            _triggerState.UpdateForegroundExe(SafeGetCurrentForegroundExe());
-            RefreshActiveAudioSessionsLocked();
-
-            _isStarted = true;
-
-            EvaluateAndApplyLocked(out switchedArgs, out stateChanged);
         }
 
         RaiseEvents(switchedArgs, stateChanged);
@@ -646,6 +692,11 @@ public sealed class AutomationCoordinator : IDisposable
         AudioSessionStateEventArgs? stateChange = null)
     {
         var sessions = SafeGetAudioSessions();
+        if (sessions is null)
+        {
+            return;
+        }
+
         var activeExes = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var session in sessions)
@@ -768,7 +819,7 @@ public sealed class AutomationCoordinator : IDisposable
         }
     }
 
-    private IReadOnlyList<AudioSessionInfo> SafeGetAudioSessions()
+    private IReadOnlyList<AudioSessionInfo>? SafeGetAudioSessions()
     {
         try
         {
@@ -777,7 +828,7 @@ public sealed class AutomationCoordinator : IDisposable
         catch (Exception ex)
         {
             _activityLog.Warn($"Failed to query active audio sessions: {ex.Message}");
-            return [];
+            return null;
         }
     }
 
