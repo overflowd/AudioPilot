@@ -1,4 +1,5 @@
 using System.IO;
+using System.Runtime.ExceptionServices;
 using SoundOutputInputChanger.Audio.Services;
 using SoundOutputInputChanger.Core.Models;
 using SoundOutputInputChanger.Core.Services;
@@ -76,6 +77,22 @@ public class ProcessMetadataResolverTests
         _output.WriteLine($"Running visible apps discovered: {apps.Count}");
     }
 
+    [Theory]
+    [InlineData("Battle.net", "battle.net.exe")]
+    [InlineData("Minecraft.Windows", "minecraft.windows.exe")]
+    [InlineData("Discord", "discord.exe")]
+    [InlineData("Spotify.EXE", "spotify.exe")]
+    [InlineData("  Battle.net  ", "battle.net.exe")]
+    [InlineData("", "")]
+    [InlineData("   ", "")]
+    [InlineData(null, "")]
+    public void LightweightProcessMonitor_NormalizeProcessName_HandlesDottedNames(string? processName, string expected)
+    {
+        string normalized = LightweightProcessMonitor.NormalizeProcessName(processName);
+
+        Assert.Equal(expected, normalized);
+    }
+
     [Fact]
     public void LightweightProcessMonitor_GetRunningExes_ReturnsNormalizedSetAndStartsStopsCleanly()
     {
@@ -127,5 +144,50 @@ public class ProcessMetadataResolverTests
             $"LiveAudioState: Render={state.RenderDevices.Count}, Capture={state.CaptureDevices.Count}, Sessions={state.Sessions.Count}, " +
             $"MasterRender={state.MasterRenderVolume?.ToString() ?? "null"}% (mute={state.MasterRenderMute?.ToString() ?? "null"}), " +
             $"LogEntries={log.Entries.Count}");
+    }
+
+    [Fact]
+    public void WindowsAudioBackend_ReadOnlySmoke_OnStaThread_CapturesLiveStateAndDisposesWithoutDeadlock()
+    {
+        ExceptionDispatchInfo? capturedException = null;
+        LiveAudioState? capturedState = null;
+
+        var staThread = new Thread(() =>
+        {
+            try
+            {
+                Assert.Equal(ApartmentState.STA, Thread.CurrentThread.GetApartmentState());
+
+                var resolver = new ProcessMetadataResolver();
+                var log = new InMemoryActivityLog();
+
+                using var backend = new WindowsAudioBackend(resolver, log);
+                capturedState = backend.CaptureLiveState();
+            }
+            catch (Exception ex)
+            {
+                capturedException = ExceptionDispatchInfo.Capture(ex);
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "WindowsAudioBackend-STA-Smoke"
+        };
+
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.Start();
+
+        bool completed = staThread.Join(TimeSpan.FromSeconds(15));
+        Assert.True(completed, "WindowsAudioBackend STA construction, CaptureLiveState, and Dispose timed out (possible COM STA/MTA deadlock).");
+
+        capturedException?.Throw();
+
+        Assert.NotNull(capturedState);
+        Assert.NotNull(capturedState.RenderDevices);
+        Assert.NotNull(capturedState.CaptureDevices);
+        Assert.NotNull(capturedState.Sessions);
+
+        _output.WriteLine(
+            $"STA LiveAudioState: Render={capturedState.RenderDevices.Count}, Capture={capturedState.CaptureDevices.Count}, Sessions={capturedState.Sessions.Count}");
     }
 }

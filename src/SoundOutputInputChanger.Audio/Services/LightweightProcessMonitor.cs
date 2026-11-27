@@ -138,6 +138,22 @@ public sealed class LightweightProcessMonitor : IProcessMonitor, IDisposable
         }
     }
 
+    public static string NormalizeProcessName(string? processName)
+    {
+        if (string.IsNullOrWhiteSpace(processName))
+        {
+            return string.Empty;
+        }
+
+        string trimmed = processName.Trim();
+        if (!trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed += ".exe";
+        }
+
+        return ExeNameNormalizer.Normalize(trimmed);
+    }
+
     private static HashSet<string> CaptureRunningExes()
     {
         var exes = new HashSet<string>(StringComparer.Ordinal);
@@ -163,7 +179,7 @@ public sealed class LightweightProcessMonitor : IProcessMonitor, IDisposable
                         continue;
                     }
 
-                    string normalized = ExeNameNormalizer.Normalize(process.ProcessName);
+                    string normalized = NormalizeProcessName(process.ProcessName);
                     if (!string.IsNullOrEmpty(normalized))
                     {
                         exes.Add(normalized);

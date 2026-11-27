@@ -15,7 +15,7 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
     private readonly ProcessMetadataResolver _resolver;
     private readonly IActivityLog _log;
     private readonly PolicyConfigClient _policyConfig = new();
-    private readonly AudioPolicyConfigClient _audioPolicyConfig = new();
+    private AudioPolicyConfigClient? _audioPolicyConfig;
 
     private readonly Lock _comSync = new();
     private readonly Lock _suppressionSync = new();
@@ -42,31 +42,40 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
 
         try
         {
-            _deviceEnumerator = (IMMDeviceEnumerator)new MMDeviceEnumerator();
-            _notificationClient = new EndpointNotificationClient(this);
-
-            int registerHr = _deviceEnumerator.RegisterEndpointNotificationCallback(_notificationClient);
-            if (registerHr < 0)
-            {
-                _log.Warn($"Failed to register Core Audio endpoint notifications (HRESULT 0x{registerHr:X8}).");
-            }
-
-            if (!_audioPolicyConfig.IsAvailable)
-            {
-                _log.Warn("Per-application audio routing (IAudioPolicyConfigFactory) is unavailable on this system.");
-            }
-
-            lock (_comSync)
-            {
-                RefreshMasterVolumeSubscriptionLocked(AudioFlow.Render);
-                RefreshMasterVolumeSubscriptionLocked(AudioFlow.Capture);
-                RefreshEndpointSessionSubscriptionsLocked();
-            }
+            // Initialize all long-lived Core Audio / WinRT COM objects in the MTA so STA callers
+            // (e.g., WPF UI thread) cannot deadlock with MTA ThreadPool callback handlers on _comSync.
+            RunOnMta(InitializeComOnMta);
         }
         catch
         {
             Dispose();
             throw;
+        }
+    }
+
+    private void InitializeComOnMta()
+    {
+        _audioPolicyConfig = new AudioPolicyConfigClient();
+        _deviceEnumerator = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+        _notificationClient = new EndpointNotificationClient(this);
+
+        int registerHr = _deviceEnumerator.RegisterEndpointNotificationCallback(_notificationClient);
+        if (registerHr < 0)
+        {
+            _log.Warn($"Failed to register Core Audio endpoint notifications (HRESULT 0x{registerHr:X8}).");
+            _notificationClient = null;
+        }
+
+        if (!_audioPolicyConfig.IsAvailable)
+        {
+            _log.Warn("Per-application audio routing (IAudioPolicyConfigFactory) is unavailable on this system.");
+        }
+
+        lock (_comSync)
+        {
+            RefreshMasterVolumeSubscriptionLocked(AudioFlow.Render);
+            RefreshMasterVolumeSubscriptionLocked(AudioFlow.Capture);
+            RefreshEndpointSessionSubscriptionsLocked();
         }
     }
 
@@ -223,12 +232,13 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
     {
         ThrowIfDisposed();
 
-        if (processId <= 0 || !_audioPolicyConfig.IsAvailable)
+        AudioPolicyConfigClient? audioPolicyConfig = _audioPolicyConfig;
+        if (processId <= 0 || audioPolicyConfig is not { IsAvailable: true })
         {
             return null;
         }
 
-        return _audioPolicyConfig.GetPersistedDefaultEndpoint(processId, flow, role);
+        return audioPolicyConfig.GetPersistedDefaultEndpoint(processId, flow, role);
     }
 
     public void SetAppDefaultEndpoint(int processId, AudioFlow flow, AudioRole role, string? deviceId)
@@ -241,12 +251,13 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
             return;
         }
 
-        if (!_audioPolicyConfig.IsAvailable)
+        AudioPolicyConfigClient? audioPolicyConfig = _audioPolicyConfig;
+        if (audioPolicyConfig is not { IsAvailable: true })
         {
             throw new NotSupportedException("Per-application audio routing (IAudioPolicyConfigFactory) is not available on this Windows version.");
         }
 
-        _audioPolicyConfig.SetPersistedDefaultEndpoint(processId, flow, role, deviceId);
+        audioPolicyConfig.SetPersistedDefaultEndpoint(processId, flow, role, deviceId);
     }
 
     public LiveAudioState CaptureLiveState()
@@ -286,7 +297,8 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
         var appRenderRoutes = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         var appCaptureRoutes = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
 
-        if (_audioPolicyConfig.IsAvailable)
+        AudioPolicyConfigClient? audioPolicyConfig = _audioPolicyConfig;
+        if (audioPolicyConfig is { IsAvailable: true })
         {
             var inspectedPids = new HashSet<int>();
             foreach (AudioSessionInfo session in sessions)
@@ -304,7 +316,7 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
 
                 try
                 {
-                    string? renderRoute = _audioPolicyConfig.GetPersistedDefaultEndpoint(
+                    string? renderRoute = audioPolicyConfig.GetPersistedDefaultEndpoint(
                         session.ProcessId,
                         AudioFlow.Render,
                         AudioRole.Multimedia);
@@ -321,7 +333,7 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
 
                 try
                 {
-                    string? captureRoute = _audioPolicyConfig.GetPersistedDefaultEndpoint(
+                    string? captureRoute = audioPolicyConfig.GetPersistedDefaultEndpoint(
                         session.ProcessId,
                         AudioFlow.Capture,
                         AudioRole.Multimedia);
@@ -361,6 +373,11 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
             return;
         }
 
+        RunOnMta(DisposeComResources);
+    }
+
+    private void DisposeComResources()
+    {
         lock (_comSync)
         {
             foreach (SessionEventSubscription sub in _sessionSubs.Values)
@@ -401,7 +418,8 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
             _notificationClient = null;
         }
 
-        _audioPolicyConfig.Dispose();
+        _audioPolicyConfig?.Dispose();
+        _audioPolicyConfig = null;
     }
 
     private IReadOnlyList<AudioDeviceInfo> GetDevicesLocked(AudioFlow flow)
@@ -1107,26 +1125,40 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
                         continue;
                     }
 
+                    IAudioSessionManager2 registeredManager = sessionManager;
+                    _endpointSessionSubs[deviceId] = new EndpointSessionSubscription(deviceId, flow, registeredManager, notification);
+                    sessionManager = null; // Ownership transferred immediately after registration succeeds.
+
                     // Calling GetSessionEnumerator and GetCount activates WASAPI session creation notifications
                     // and lets us subscribe to all currently live sessions on this endpoint.
-                    if (sessionManager.GetSessionEnumerator(out sessionEnum) >= 0 &&
+                    if (registeredManager.GetSessionEnumerator(out sessionEnum) >= 0 &&
                         sessionEnum is not null &&
                         sessionEnum.GetCount(out int sessionCount) >= 0)
                     {
                         for (int s = 0; s < sessionCount; s++)
                         {
-                            if (sessionEnum.GetSession(s, out IAudioSessionControl control) >= 0 && control is not null)
+                            IAudioSessionControl? control = null;
+                            bool retained = false;
+                            try
                             {
-                                if (!TrySubscribeSessionControlLocked(control, flow, deviceId, out _))
+                                if (sessionEnum.GetSession(s, out control) >= 0 && control is not null)
+                                {
+                                    retained = TrySubscribeSessionControlLocked(control, flow, deviceId, out _);
+                                }
+                            }
+                            catch
+                            {
+                                // Skip expired or inaccessible sessions.
+                            }
+                            finally
+                            {
+                                if (!retained)
                                 {
                                     SafeReleaseComObject(control);
                                 }
                             }
                         }
                     }
-
-                    _endpointSessionSubs[deviceId] = new EndpointSessionSubscription(deviceId, flow, sessionManager, notification);
-                    sessionManager = null; // Ownership transferred.
                 }
                 catch (Exception ex)
                 {
@@ -1535,6 +1567,17 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
         }
 
         SafeReleaseComObject(subscription.Control);
+    }
+
+    private static void RunOnMta(Action action)
+    {
+        if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
+        {
+            Task.Run(action).GetAwaiter().GetResult();
+            return;
+        }
+
+        action();
     }
 
     private static void SafeReleaseComObject(object? comObject)
