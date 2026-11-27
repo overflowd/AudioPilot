@@ -199,6 +199,10 @@ public sealed class ProfileExecutionEngine
 
             if (IsRoutedByProfile(activeProfile, normalizedExe, pending.Flow))
             {
+                _routeBaselines.TryAdd((normalizedExe, pending.Flow), pending.RestoreDeviceId);
+                config.PendingRouteResets.RemoveAt(i);
+                modified = true;
+                _log.Info($"Adopted pending {pending.Flow} route baseline for '{normalizedExe}' into active profile '{activeProfile!.Name}'.");
                 continue;
             }
 
@@ -310,7 +314,12 @@ public sealed class ProfileExecutionEngine
             return;
         }
 
-        ApplyProfile(profile, next.TriggerExeName, trackUnwindBaselines, trackSnapshotTouched);
+        ApplyProfile(
+            profile,
+            next.TriggerExeName,
+            trackUnwindBaselines,
+            trackSnapshotTouched,
+            config.PendingRouteResets);
 
         var reason = next.IsManualLock
             ? "Manual lock"
@@ -324,7 +333,8 @@ public sealed class ProfileExecutionEngine
         AudioProfile profile,
         string? triggerExe,
         bool trackUnwindBaselines,
-        bool trackSnapshotTouched)
+        bool trackSnapshotTouched,
+        List<PendingRouteReset>? pendingRouteResets = null)
     {
         IReadOnlyList<AudioDeviceInfo>? renderDevices = null;
         IReadOnlyList<AudioDeviceInfo>? captureDevices = null;
@@ -386,7 +396,13 @@ public sealed class ProfileExecutionEngine
 
         if (profile.AppDeviceRoutes.Count > 0)
         {
-            ApplyAppDeviceRoutes(profile, sessions, ref renderDevices, ref captureDevices, trackUnwindBaselines);
+            ApplyAppDeviceRoutes(
+                profile,
+                sessions,
+                ref renderDevices,
+                ref captureDevices,
+                trackUnwindBaselines,
+                pendingRouteResets);
         }
 
         ApplySessionVolumesAndDucking(profile, triggerExe, sessions, trackUnwindBaselines);
@@ -510,7 +526,8 @@ public sealed class ProfileExecutionEngine
         IReadOnlyList<AudioSessionInfo> sessions,
         ref IReadOnlyList<AudioDeviceInfo>? renderDevices,
         ref IReadOnlyList<AudioDeviceInfo>? captureDevices,
-        bool trackUnwindBaselines)
+        bool trackUnwindBaselines,
+        List<PendingRouteReset>? pendingRouteResets = null)
     {
         foreach (var route in profile.AppDeviceRoutes)
         {
@@ -541,7 +558,8 @@ public sealed class ProfileExecutionEngine
                     route.RenderFallbackDevices,
                     renderDevices,
                     matchingPids,
-                    trackUnwindBaselines);
+                    trackUnwindBaselines,
+                    pendingRouteResets);
             }
 
             if (route.ResetCaptureToSystemDefault || route.CaptureFallbackDevices.Count > 0)
@@ -554,7 +572,8 @@ public sealed class ProfileExecutionEngine
                     route.CaptureFallbackDevices,
                     captureDevices,
                     matchingPids,
-                    trackUnwindBaselines);
+                    trackUnwindBaselines,
+                    pendingRouteResets);
             }
         }
     }
@@ -566,7 +585,8 @@ public sealed class ProfileExecutionEngine
         IReadOnlyList<DeviceFallbackEntry> fallbackDevices,
         IReadOnlyList<AudioDeviceInfo>? availableDevices,
         IReadOnlyList<int> processIds,
-        bool trackUnwindBaselines)
+        bool trackUnwindBaselines,
+        List<PendingRouteReset>? pendingRouteResets = null)
     {
         string? targetDeviceId;
         if (resetToSystemDefault)
@@ -591,10 +611,25 @@ public sealed class ProfileExecutionEngine
         }
 
         string? originalEndpoint = null;
+        var adoptedFromPending = false;
         var hasBaseline = _routeBaselines.ContainsKey((normalizedExe, flow));
         if (trackUnwindBaselines && !hasBaseline && processIds.Count > 0)
         {
-            originalEndpoint = SafeGetAppDefaultEndpoint(processIds[0], flow);
+            if (pendingRouteResets is not null)
+            {
+                var pendingIndex = pendingRouteResets.FindIndex(p =>
+                    ExeNameNormalizer.Normalize(p.ExeName) == normalizedExe && p.Flow == flow);
+                if (pendingIndex >= 0)
+                {
+                    originalEndpoint = pendingRouteResets[pendingIndex].RestoreDeviceId;
+                    adoptedFromPending = true;
+                }
+            }
+
+            if (!adoptedFromPending)
+            {
+                originalEndpoint = SafeGetAppDefaultEndpoint(processIds[0], flow);
+            }
         }
 
         var anySucceeded = false;
@@ -606,9 +641,18 @@ public sealed class ProfileExecutionEngine
             }
         }
 
-        if (anySucceeded && trackUnwindBaselines && !hasBaseline)
+        if (anySucceeded && trackUnwindBaselines)
         {
-            _routeBaselines[(normalizedExe, flow)] = originalEndpoint;
+            if (!hasBaseline)
+            {
+                _routeBaselines[(normalizedExe, flow)] = originalEndpoint;
+            }
+
+            if (adoptedFromPending && pendingRouteResets is not null)
+            {
+                pendingRouteResets.RemoveAll(p =>
+                    ExeNameNormalizer.Normalize(p.ExeName) == normalizedExe && p.Flow == flow);
+            }
         }
     }
 
@@ -814,19 +858,21 @@ public sealed class ProfileExecutionEngine
                 .Distinct()
                 .ToList();
 
-            if (matchingPids.Count > 0)
+            var allSucceeded = matchingPids.Count > 0;
+            foreach (var pid in matchingPids)
             {
-                foreach (var pid in matchingPids)
+                if (!TrySetAppDefaultEndpointAllRoles(pid, flow, restoreDeviceId, exeName))
                 {
-                    TrySetAppDefaultEndpointAllRoles(pid, flow, restoreDeviceId, exeName);
+                    allSucceeded = false;
                 }
             }
-            else
+
+            if (!allSucceeded)
             {
                 config.PendingRouteResets.RemoveAll(p =>
                     ExeNameNormalizer.Normalize(p.ExeName) == exeName && p.Flow == flow);
                 config.PendingRouteResets.Add(new PendingRouteReset(exeName, flow, restoreDeviceId));
-                _log.Info($"Queued pending {flow} route reset for exited app '{exeName}'.");
+                _log.Info($"Queued pending {flow} route reset for '{exeName}'.");
             }
         }
 

@@ -597,4 +597,133 @@ public class ProfileExecutionEngineTests
         log.Clear();
         Assert.Empty(log.Entries);
     }
+
+    [Fact]
+    public void ExitedRoutedApp_RelaunchUnderActiveRoutingProfile_AdoptsOriginalBaselineAndUnwindsToNull()
+    {
+        var backend = CreateStandardBackend();
+        backend.AddSession(new AudioSessionInfo("sess-spotify-1", 701, "spotify.exe", "Spotify", AudioFlow.Render, "dev-headset", true, 80, false));
+
+        var defaultProfile = new AudioProfile { Name = "Default" };
+        var meetingProfile = new AudioProfile
+        {
+            Name = "Meeting",
+            AppDeviceRoutes =
+            [
+                new AppDeviceRoute
+                {
+                    ExeName = "spotify.exe",
+                    RenderFallbackDevices = [new DeviceFallbackEntry("dev-speakers", "Speakers")]
+                }
+            ]
+        };
+
+        var config = new AppConfig(
+            [defaultProfile, meetingProfile],
+            [],
+            new AppSettings { RevertMode = RevertMode.DefaultProfile, DefaultProfileId = defaultProfile.Id },
+            []);
+
+        var engine = new ProfileExecutionEngine(backend, new InMemoryActivityLog());
+        var meetingDecision = new RuleDecision(Guid.NewGuid(), meetingProfile.Id, "zoom.exe", TriggerMode.ActiveAudioSession, false, false);
+
+        // 1. Meeting activates and routes spotify.exe (baseline was null) -> dev-speakers
+        engine.ApplyTransition(TransitionKind.RuleActivated, RuleDecision.Idle, meetingDecision, config, EmptySet, EmptySet);
+        Assert.Equal("dev-speakers", backend.GetAppDefaultEndpoint(701, AudioFlow.Render, AudioRole.Multimedia));
+
+        // 2. spotify.exe exits before revert -> PendingRouteReset(spotify.exe, Render, null) queued
+        backend.RemoveSessionsForExe("spotify.exe");
+        engine.ApplyTransition(TransitionKind.RevertedToIdle, meetingDecision, RuleDecision.Idle, config, EmptySet, EmptySet);
+        Assert.Single(config.PendingRouteResets);
+
+        // 3. Meeting activates again; then spotify.exe launches with Windows' stale persisted route ("dev-speakers")
+        engine.ApplyTransition(TransitionKind.RuleActivated, RuleDecision.Idle, meetingDecision, config, EmptySet, EmptySet);
+        var relaunched1 = new AudioSessionInfo("sess-spotify-2", 702, "spotify.exe", "Spotify", AudioFlow.Render, "dev-speakers", true, 80, false);
+        backend.AddSession(relaunched1);
+        backend.SetInitialAppDefaultEndpoint(702, AudioFlow.Render, AudioRole.Multimedia, "dev-speakers");
+        backend.ClearCallHistory();
+
+        var modified = engine.TryApplyPendingRouteResetsForSession(relaunched1, config, meetingProfile);
+        Assert.True(modified);
+        Assert.Empty(config.PendingRouteResets);
+        Assert.Empty(backend.SetAppDefaultEndpointCalls);
+
+        engine.ApplyToLateStartingSession(relaunched1, meetingProfile, "zoom.exe", EmptySet);
+        Assert.Equal("dev-speakers", backend.GetAppDefaultEndpoint(702, AudioFlow.Render, AudioRole.Multimedia));
+
+        // 4. Meeting reverts -> must restore original null baseline (not stale "dev-speakers")
+        engine.ApplyTransition(TransitionKind.RevertedToIdle, meetingDecision, RuleDecision.Idle, config, EmptySet, EmptySet);
+        Assert.Null(backend.GetAppDefaultEndpoint(702, AudioFlow.Render, AudioRole.Multimedia));
+
+        // 5. Also verify direct ApplyTransition adoption when spotify.exe is already running with a queued PendingRouteReset
+        backend.RemoveSessionsForExe("spotify.exe");
+        var relaunched2 = new AudioSessionInfo("sess-spotify-3", 703, "spotify.exe", "Spotify", AudioFlow.Render, "dev-speakers", true, 80, false);
+        backend.AddSession(relaunched2);
+        backend.SetInitialAppDefaultEndpoint(703, AudioFlow.Render, AudioRole.Multimedia, "dev-speakers");
+        config.PendingRouteResets.Add(new PendingRouteReset("spotify.exe", AudioFlow.Render, null));
+
+        engine.ApplyTransition(TransitionKind.RuleActivated, RuleDecision.Idle, meetingDecision, config, EmptySet, EmptySet);
+        Assert.Empty(config.PendingRouteResets);
+        Assert.Equal("dev-speakers", backend.GetAppDefaultEndpoint(703, AudioFlow.Render, AudioRole.Multimedia));
+
+        engine.ApplyTransition(TransitionKind.RevertedToIdle, meetingDecision, RuleDecision.Idle, config, EmptySet, EmptySet);
+        Assert.Null(backend.GetAppDefaultEndpoint(703, AudioFlow.Render, AudioRole.Multimedia));
+    }
+
+    [Fact]
+    public void FailedRouteUnwindOnRunningPid_QueuesPendingResetForLaterRecovery()
+    {
+        var backend = CreateStandardBackend();
+        backend.AddSession(new AudioSessionInfo("sess-spotify", 802, "spotify.exe", "Spotify", AudioFlow.Render, "dev-headset", true, 80, false));
+
+        var defaultProfile = new AudioProfile { Name = "Default" };
+        var meetingProfile = new AudioProfile
+        {
+            Name = "Meeting",
+            AppDeviceRoutes =
+            [
+                new AppDeviceRoute
+                {
+                    ExeName = "spotify.exe",
+                    RenderFallbackDevices = [new DeviceFallbackEntry("dev-speakers", "Speakers")]
+                }
+            ]
+        };
+
+        var config = new AppConfig(
+            [defaultProfile, meetingProfile],
+            [],
+            new AppSettings { RevertMode = RevertMode.DefaultProfile, DefaultProfileId = defaultProfile.Id },
+            []);
+
+        var log = new InMemoryActivityLog();
+        var engine = new ProfileExecutionEngine(backend, log);
+        var meetingDecision = new RuleDecision(Guid.NewGuid(), meetingProfile.Id, "zoom.exe", TriggerMode.ActiveAudioSession, false, false);
+
+        engine.ApplyTransition(TransitionKind.RuleActivated, RuleDecision.Idle, meetingDecision, config, EmptySet, EmptySet);
+        Assert.Equal("dev-speakers", backend.GetAppDefaultEndpoint(802, AudioFlow.Render, AudioRole.Multimedia));
+
+        // Simulate transient COM failure / exited PID race during unwind reset
+        backend.OnSetAppDefaultEndpointThrow = (_, _, _, deviceId) =>
+            deviceId is null ? new COMException("Process exited mid-unwind", unchecked((int)0x80070005)) : null;
+
+        engine.ApplyTransition(TransitionKind.RevertedToIdle, meetingDecision, RuleDecision.Idle, config, EmptySet, EmptySet);
+
+        Assert.Contains(log.Entries, e => e.Level == ActivityLogLevel.Warning);
+        var pending = Assert.Single(config.PendingRouteResets);
+        Assert.Equal("spotify.exe", pending.ExeName);
+        Assert.Equal(AudioFlow.Render, pending.Flow);
+        Assert.Null(pending.RestoreDeviceId);
+
+        // Next launch recovers the route cleanly once backend calls succeed
+        backend.OnSetAppDefaultEndpointThrow = null;
+        var nextLaunch = new AudioSessionInfo("sess-spotify-next", 803, "spotify.exe", "Spotify", AudioFlow.Render, "dev-speakers", true, 80, false);
+        backend.AddSession(nextLaunch);
+        backend.SetInitialAppDefaultEndpoint(803, AudioFlow.Render, AudioRole.Multimedia, "dev-speakers");
+
+        var modified = engine.TryApplyPendingRouteResetsForSession(nextLaunch, config, activeProfile: null);
+        Assert.True(modified);
+        Assert.Empty(config.PendingRouteResets);
+        Assert.Null(backend.GetAppDefaultEndpoint(803, AudioFlow.Render, AudioRole.Multimedia));
+    }
 }
