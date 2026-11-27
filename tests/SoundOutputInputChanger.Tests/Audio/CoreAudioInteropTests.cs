@@ -136,4 +136,19 @@ public class CoreAudioInteropTests
 
         _output.WriteLine($"Current process ({Environment.ProcessId}) persisted Render/Console endpoint: {persistedEndpoint ?? "<System Default>"}");
     }
+
+    [Fact]
+    public void AudioPolicyConfigClient_Dispose_IsIdempotentAndRejectsSubsequentCalls()
+    {
+        var client = new AudioPolicyConfigClient();
+
+        client.Dispose();
+        client.Dispose();
+
+        Assert.False(client.IsAvailable);
+        Assert.Throws<ObjectDisposedException>(() =>
+            client.GetPersistedDefaultEndpoint(Environment.ProcessId, AudioFlow.Render, AudioRole.Console));
+        Assert.Throws<ObjectDisposedException>(() =>
+            client.SetPersistedDefaultEndpoint(Environment.ProcessId, AudioFlow.Render, AudioRole.Console, null));
+    }
 }

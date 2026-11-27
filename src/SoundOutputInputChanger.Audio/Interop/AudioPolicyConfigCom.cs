@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using SoundOutputInputChanger.Core.Models;
 
 namespace SoundOutputInputChanger.Audio.Interop;
@@ -42,12 +43,14 @@ public sealed class AudioPolicyConfigClient : IDisposable
             SlotGetPersistedDefaultAudioEndpoint)
     ];
 
-    private IntPtr _factoryPtr;
-    private SetPersistedDefaultAudioEndpointDelegate? _setPersistedDefaultAudioEndpoint;
-    private GetPersistedDefaultAudioEndpointDelegate? _getPersistedDefaultAudioEndpoint;
-    private bool _disposed;
+    private readonly SafeComFactoryHandle? _factoryHandle;
+    private readonly SetPersistedDefaultAudioEndpointDelegate? _setPersistedDefaultAudioEndpoint;
+    private readonly GetPersistedDefaultAudioEndpointDelegate? _getPersistedDefaultAudioEndpoint;
+    private int _disposed;
 
-    public bool IsAvailable => !_disposed && _factoryPtr != IntPtr.Zero;
+    public bool IsAvailable =>
+        Volatile.Read(ref _disposed) == 0 &&
+        _factoryHandle is { IsInvalid: false, IsClosed: false };
 
     public string? ActiveVariantName { get; }
 
@@ -59,32 +62,33 @@ public sealed class AudioPolicyConfigClient : IDisposable
                 out SetPersistedDefaultAudioEndpointDelegate? setFn,
                 out GetPersistedDefaultAudioEndpointDelegate? getFn))
         {
-            _factoryPtr = factoryPtr;
+            _factoryHandle = new SafeComFactoryHandle(factoryPtr);
             ActiveVariantName = variantName;
             _setPersistedDefaultAudioEndpoint = setFn;
             _getPersistedDefaultAudioEndpoint = getFn;
         }
     }
 
-    ~AudioPolicyConfigClient()
-    {
-        Dispose(disposing: false);
-    }
-
     public string? GetPersistedDefaultEndpoint(int processId, AudioFlow flow, AudioRole role)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-        if (!IsAvailable || _getPersistedDefaultAudioEndpoint is null)
+        SafeComFactoryHandle? factoryHandle = _factoryHandle;
+        GetPersistedDefaultAudioEndpointDelegate? getFn = _getPersistedDefaultAudioEndpoint;
+        if (factoryHandle is null || getFn is null)
         {
             return null;
         }
 
+        bool addedRef = false;
         IntPtr hstring = IntPtr.Zero;
         try
         {
-            int hr = _getPersistedDefaultAudioEndpoint(
-                _factoryPtr,
+            factoryHandle.DangerousAddRef(ref addedRef);
+            IntPtr factoryPtr = factoryHandle.DangerousGetHandle();
+
+            int hr = getFn(
+                factoryPtr,
                 unchecked((uint)processId),
                 MapFlow(flow),
                 MapRole(role),
@@ -116,27 +120,42 @@ public sealed class AudioPolicyConfigClient : IDisposable
             string rawPath = Marshal.PtrToStringUni(rawBuffer, checked((int)length));
             return ExtractEndpointIdFromDeviceInterfacePath(rawPath);
         }
+        catch (ObjectDisposedException)
+        {
+            throw new ObjectDisposedException(nameof(AudioPolicyConfigClient));
+        }
         finally
         {
             if (hstring != IntPtr.Zero)
             {
                 _ = WindowsDeleteString(hstring);
             }
+
+            if (addedRef)
+            {
+                factoryHandle.DangerousRelease();
+            }
         }
     }
 
     public void SetPersistedDefaultEndpoint(int processId, AudioFlow flow, AudioRole role, string? endpointId)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-        if (!IsAvailable || _setPersistedDefaultAudioEndpoint is null)
+        SafeComFactoryHandle? factoryHandle = _factoryHandle;
+        SetPersistedDefaultAudioEndpointDelegate? setFn = _setPersistedDefaultAudioEndpoint;
+        if (factoryHandle is null || setFn is null)
         {
             throw new InvalidOperationException("IAudioPolicyConfigFactory is not available on this Windows version.");
         }
 
+        bool addedRef = false;
         IntPtr hstring = IntPtr.Zero;
         try
         {
+            factoryHandle.DangerousAddRef(ref addedRef);
+            IntPtr factoryPtr = factoryHandle.DangerousGetHandle();
+
             if (!string.IsNullOrWhiteSpace(endpointId))
             {
                 string deviceInterfacePath = FormatDeviceInterfacePath(endpointId, flow);
@@ -151,8 +170,8 @@ public sealed class AudioPolicyConfigClient : IDisposable
                 }
             }
 
-            int hr = _setPersistedDefaultAudioEndpoint(
-                _factoryPtr,
+            int hr = setFn(
+                factoryPtr,
                 unchecked((uint)processId),
                 MapFlow(flow),
                 MapRole(role),
@@ -163,11 +182,20 @@ public sealed class AudioPolicyConfigClient : IDisposable
                 Marshal.ThrowExceptionForHR(hr);
             }
         }
+        catch (ObjectDisposedException)
+        {
+            throw new ObjectDisposedException(nameof(AudioPolicyConfigClient));
+        }
         finally
         {
             if (hstring != IntPtr.Zero)
             {
                 _ = WindowsDeleteString(hstring);
+            }
+
+            if (addedRef)
+            {
+                factoryHandle.DangerousRelease();
             }
         }
     }
@@ -213,21 +241,12 @@ public sealed class AudioPolicyConfigClient : IDisposable
 
     public void Dispose()
     {
-        Dispose(disposing: true);
-        GC.SuppressFinalize(this);
-    }
-
-    private void Dispose(bool disposing)
-    {
-        _disposed = true;
-        _setPersistedDefaultAudioEndpoint = null;
-        _getPersistedDefaultAudioEndpoint = null;
-
-        IntPtr ptr = Interlocked.Exchange(ref _factoryPtr, IntPtr.Zero);
-        if (ptr != IntPtr.Zero)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
-            Marshal.Release(ptr);
+            return;
         }
+
+        _factoryHandle?.Dispose();
     }
 
     private static bool TryProbeFactory(
@@ -331,6 +350,25 @@ public sealed class AudioPolicyConfigClient : IDisposable
         AudioRole.Communications => ERole.eCommunications,
         _ => throw new ArgumentOutOfRangeException(nameof(role), role, "Unsupported audio role.")
     };
+
+    private sealed class SafeComFactoryHandle : SafeHandleZeroOrMinusOneIsInvalid
+    {
+        public SafeComFactoryHandle(IntPtr comPointer)
+            : base(ownsHandle: true)
+        {
+            SetHandle(comPointer);
+        }
+
+        protected override bool ReleaseHandle()
+        {
+            if (handle != IntPtr.Zero)
+            {
+                Marshal.Release(handle);
+            }
+
+            return true;
+        }
+    }
 
     private readonly record struct VariantDescriptor(
         string Name,
