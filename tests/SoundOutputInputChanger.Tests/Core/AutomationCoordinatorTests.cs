@@ -1,3 +1,4 @@
+using System.IO;
 using SoundOutputInputChanger.Core.Engine;
 using SoundOutputInputChanger.Core.Models;
 using SoundOutputInputChanger.Core.Services;
@@ -19,6 +20,7 @@ public class AutomationCoordinatorTests
         public int LoadCount { get; private set; }
         public int SaveCount { get; private set; }
         public AppConfig? LastSavedConfig { get; private set; }
+        public Exception? SaveException { get; set; }
 
         public AppConfig Load()
         {
@@ -29,6 +31,11 @@ public class AutomationCoordinatorTests
         public void Save(AppConfig config)
         {
             SaveCount++;
+            if (SaveException is not null)
+            {
+                throw SaveException;
+            }
+
             LastSavedConfig = config;
             _config = config;
         }
@@ -553,7 +560,7 @@ public class AutomationCoordinatorTests
             triggerMode: TriggerMode.ActiveAudioSession,
             profileId: meetingProfile.Id);
 
-        var pendingReset = new PendingRouteReset("spotify.exe", AudioFlow.Render, null);
+        var pendingReset = new PendingRouteReset("discord.exe", AudioFlow.Render, null);
         var config = new AppConfig(
             [defaultProfile, meetingProfile],
             [zoomRule],
@@ -939,5 +946,253 @@ public class AutomationCoordinatorTests
         Assert.True(fgMonitor.IsRunning);
         Assert.True(procMonitor.IsRunning);
         Assert.Equal(gamingProfile.Id, coordinator.CurrentDecision.ProfileId);
+    }
+
+    [Fact]
+    public void ReloadConfig_WhenStoreSaveThrows_LeavesInMemoryConfigAndManualLockUnchanged()
+    {
+        var defaultProfile = CreateDefaultProfile();
+        var gamingProfile = CreateGamingProfile();
+        var initialConfig = new AppConfig(
+            [defaultProfile, gamingProfile],
+            [],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            []);
+
+        var configStore = new FakeConfigStore(initialConfig);
+        var backend = CreateStandardBackend();
+        var fgMonitor = new FakeForegroundWindowMonitor();
+        var procMonitor = new FakeProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+        coordinator.SetManualLock(gamingProfile.Id);
+        Assert.Equal(gamingProfile.Id, coordinator.ManualLockedProfileId);
+
+        configStore.SaveException = new IOException("Disk full");
+
+        var updatedConfig = new AppConfig(
+            [defaultProfile],
+            [],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            []);
+
+        Assert.Throws<IOException>(() => coordinator.ReloadConfig(updatedConfig));
+
+        Assert.Equal(2, coordinator.Config.Profiles.Count);
+        Assert.Contains(coordinator.Config.Profiles, p => p.Id == gamingProfile.Id);
+        Assert.Equal(gamingProfile.Id, coordinator.ManualLockedProfileId);
+    }
+
+    [Fact]
+    public void ReloadConfig_PreservesConcurrentPendingRouteResets()
+    {
+        var defaultProfile = CreateDefaultProfile();
+        var pendingReset = new PendingRouteReset("discord.exe", AudioFlow.Render, "dev-speakers");
+        var initialConfig = new AppConfig(
+            [defaultProfile],
+            [],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            [pendingReset]);
+
+        var configStore = new FakeConfigStore(initialConfig);
+        var backend = CreateStandardBackend();
+        var fgMonitor = new FakeForegroundWindowMonitor();
+        var procMonitor = new FakeProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        // Simulate a stale UI config snapshot that does not contain the live pending route reset.
+        var staleUiConfig = new AppConfig(
+            [defaultProfile],
+            [],
+            new AppSettings { DefaultProfileId = defaultProfile.Id, ForegroundDebounceMs = 250 },
+            []);
+
+        coordinator.ReloadConfig(staleUiConfig);
+
+        Assert.Contains(pendingReset, coordinator.Config.PendingRouteResets);
+        Assert.NotNull(configStore.LastSavedConfig);
+        Assert.Contains(pendingReset, configStore.LastSavedConfig!.PendingRouteResets);
+        Assert.Equal(250, coordinator.Config.Settings.ForegroundDebounceMs);
+    }
+
+    [Fact]
+    public void ReloadConfig_WhenActiveProfileEdited_ImmediatelyReappliesUpdatedProfile()
+    {
+        var defaultProfile = CreateDefaultProfile();
+        var meetingProfile = CreateMeetingProfile();
+        var zoomRule = new AutomationRule(
+            Guid.NewGuid(),
+            "Zoom Meeting",
+            enabled: true,
+            priorityOrder: 0,
+            targetExeName: "zoom.exe",
+            triggerMode: TriggerMode.ActiveAudioSession,
+            profileId: meetingProfile.Id);
+
+        var initialConfig = new AppConfig(
+            [defaultProfile, meetingProfile],
+            [zoomRule],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            []);
+
+        var configStore = new FakeConfigStore(initialConfig);
+        var backend = CreateStandardBackend();
+        backend.AddSession(new AudioSessionInfo("sess-zoom", 1001, "zoom.exe", "Zoom", AudioFlow.Render, "dev-speakers", IsActive: true, VolumePercent: 100, Mute: false));
+        backend.AddSession(new AudioSessionInfo("sess-spotify", 2001, "spotify.exe", "Spotify", AudioFlow.Render, "dev-speakers", IsActive: true, VolumePercent: 80, Mute: false));
+
+        var fgMonitor = new FakeForegroundWindowMonitor();
+        var procMonitor = new FakeProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        var switchedEvents = new List<ProfileSwitchedEventArgs>();
+        coordinator.ProfileSwitched += (_, args) => switchedEvents.Add(args);
+
+        coordinator.Start();
+
+        Assert.Equal("dev-headset", backend.GetDefaultDeviceId(AudioFlow.Render, AudioRole.Multimedia));
+        Assert.Equal(20, backend.GetSession("sess-spotify")!.VolumePercent);
+        switchedEvents.Clear();
+
+        // Edit the active profile's render device, master volume, and wildcard ducking ceiling.
+        var editedMeeting = new AudioProfile
+        {
+            Id = meetingProfile.Id,
+            Name = "Meeting",
+            DefaultRenderTarget = new DeviceRoleTarget(
+                DeviceTargetMode.SetDevice,
+                RoleScope.Both,
+                primaryDevices: [new DeviceFallbackEntry("dev-monitor", "Monitor")]),
+            MasterRenderVolume = 60,
+            MasterRenderMute = false,
+            WildcardDucking = new WildcardDuckingConfig(enabled: true, volumePercent: 45, mute: false)
+        };
+
+        var updatedConfig = new AppConfig(
+            [defaultProfile, editedMeeting],
+            [zoomRule],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            []);
+
+        coordinator.ReloadConfig(updatedConfig);
+
+        Assert.Equal("dev-monitor", backend.GetDefaultDeviceId(AudioFlow.Render, AudioRole.Multimedia));
+        Assert.Equal((60, false), backend.GetMasterVolume(AudioFlow.Render));
+        Assert.Equal(45, backend.GetSession("sess-spotify")!.VolumePercent);
+        Assert.Single(switchedEvents);
+        Assert.Equal("Profile updated", switchedEvents[0].Reason);
+    }
+
+    [Fact]
+    public void SessionStateChanged_DoesNotLetStaleEventOverrideLiveSessionIsActive()
+    {
+        var defaultProfile = CreateDefaultProfile();
+        var meetingProfile = CreateMeetingProfile();
+        var zoomRule = new AutomationRule(
+            Guid.NewGuid(),
+            "Zoom Meeting",
+            enabled: true,
+            priorityOrder: 0,
+            targetExeName: "zoom.exe",
+            triggerMode: TriggerMode.ActiveAudioSession,
+            profileId: meetingProfile.Id);
+
+        var config = new AppConfig(
+            [defaultProfile, meetingProfile],
+            [zoomRule],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            []);
+
+        var configStore = new FakeConfigStore(config);
+        var backend = CreateStandardBackend();
+        backend.AddSession(new AudioSessionInfo("sess-zoom", 1001, "zoom.exe", "Zoom", AudioFlow.Render, "dev-speakers", IsActive: true, VolumePercent: 100, Mute: false));
+
+        var fgMonitor = new FakeForegroundWindowMonitor();
+        var procMonitor = new FakeProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+        Assert.Equal(meetingProfile.Id, coordinator.CurrentDecision.ProfileId);
+
+        // Live WASAPI session is now inactive, but an out-of-order stale event reports IsActive = true.
+        backend.AddSession(new AudioSessionInfo("sess-zoom", 1001, "zoom.exe", "Zoom", AudioFlow.Render, "dev-speakers", IsActive: false, VolumePercent: 100, Mute: false));
+        backend.RaiseSessionStateChanged("sess-zoom", 1001, "zoom.exe", AudioFlow.Render, isActive: true, updateState: false);
+
+        Assert.Equal(RuleDecision.Idle, coordinator.CurrentDecision);
+    }
+
+    [Fact]
+    public void Start_AppliesPendingRouteResetForPreExistingSession()
+    {
+        var defaultProfile = CreateDefaultProfile();
+        var config = new AppConfig(
+            [defaultProfile],
+            [],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            [new PendingRouteReset("spotify.exe", AudioFlow.Render, null)]);
+
+        var configStore = new FakeConfigStore(config);
+        var backend = CreateStandardBackend();
+        backend.AddSession(new AudioSessionInfo("sess-spotify", 2001, "spotify.exe", "Spotify", AudioFlow.Render, "dev-speakers", IsActive: true, VolumePercent: 80, Mute: false));
+        backend.SetInitialAppDefaultEndpoint(2001, AudioFlow.Render, AudioRole.Multimedia, "dev-headset");
+
+        var fgMonitor = new FakeForegroundWindowMonitor();
+        var procMonitor = new FakeProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        Assert.Null(backend.GetAppDefaultEndpoint(2001, AudioFlow.Render, AudioRole.Multimedia));
+        Assert.Empty(coordinator.Config.PendingRouteResets);
+        Assert.False(procMonitor.IsRunning);
+        Assert.True(configStore.SaveCount >= 1);
+    }
+
+    [Fact]
+    public void OnRunningExesChanged_AppliesPendingRouteResetForMatchingLiveSession()
+    {
+        var defaultProfile = CreateDefaultProfile();
+        var config = new AppConfig(
+            [defaultProfile],
+            [],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            [new PendingRouteReset("spotify.exe", AudioFlow.Render, null)]);
+
+        var configStore = new FakeConfigStore(config);
+        var backend = CreateStandardBackend();
+        var fgMonitor = new FakeForegroundWindowMonitor();
+        var procMonitor = new FakeProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        Assert.True(procMonitor.IsRunning);
+        Assert.Single(coordinator.Config.PendingRouteResets);
+
+        // App starts with a live session without SessionCreated firing, then ProcessMonitor observes it.
+        backend.AddSession(new AudioSessionInfo("sess-spotify", 2002, "spotify.exe", "Spotify", AudioFlow.Render, "dev-speakers", IsActive: true, VolumePercent: 80, Mute: false));
+        backend.SetInitialAppDefaultEndpoint(2002, AudioFlow.Render, AudioRole.Multimedia, "dev-headset");
+
+        var savesBefore = configStore.SaveCount;
+        procMonitor.RaiseRunningExesChanged("spotify.exe");
+
+        Assert.Null(backend.GetAppDefaultEndpoint(2002, AudioFlow.Render, AudioRole.Multimedia));
+        Assert.Empty(coordinator.Config.PendingRouteResets);
+        Assert.Equal(savesBefore + 1, configStore.SaveCount);
+        Assert.False(procMonitor.IsRunning);
     }
 }

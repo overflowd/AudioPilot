@@ -147,6 +147,11 @@ public sealed class AutomationCoordinator : IDisposable
                 _isStarted = true;
 
                 EvaluateAndApplyLocked(out switchedArgs, out stateChanged);
+
+                if (_config.PendingRouteResets.Count > 0 && TryApplyPendingRouteResetsForLiveSessionsLocked())
+                {
+                    stateChanged = true;
+                }
             }
             catch
             {
@@ -274,6 +279,14 @@ public sealed class AutomationCoordinator : IDisposable
         RaiseEvents(switchedArgs, stateChanged);
     }
 
+    public AppConfig GetConfigSnapshot()
+    {
+        lock (_sync)
+        {
+            return CloneConfig(_config);
+        }
+    }
+
     public void ReloadConfig(AppConfig updatedConfig)
     {
         ArgumentNullException.ThrowIfNull(updatedConfig);
@@ -282,25 +295,104 @@ public sealed class AutomationCoordinator : IDisposable
 
         lock (_sync)
         {
-            _config = updatedConfig;
-            _configLoaded = true;
-
-            if (_manualLockedProfileId is Guid lockedId &&
-                !_config.Profiles.Any(p => p.Id == lockedId))
-            {
-                _manualLockedProfileId = null;
-            }
-
-            _configStore.Save(_config);
-
-            if (_isStarted)
-            {
-                UpdateProcessMonitorStateLocked();
-                EvaluateAndApplyLocked(out switchedArgs, out _);
-            }
+            ApplyConfigUpdateLocked(updatedConfig, mergeLivePendingResets: true, out switchedArgs);
         }
 
         RaiseEvents(switchedArgs, stateChanged: true);
+    }
+
+    public void UpdateConfig(Func<AppConfig, AppConfig> buildUpdatedConfig)
+    {
+        ArgumentNullException.ThrowIfNull(buildUpdatedConfig);
+
+        ProfileSwitchedEventArgs? switchedArgs = null;
+
+        lock (_sync)
+        {
+            var snapshot = CloneConfig(_config);
+            var updatedConfig = buildUpdatedConfig(snapshot)
+                ?? throw new InvalidOperationException("Updated configuration cannot be null.");
+
+            ApplyConfigUpdateLocked(updatedConfig, mergeLivePendingResets: false, out switchedArgs);
+        }
+
+        RaiseEvents(switchedArgs, stateChanged: true);
+    }
+
+    public void NotifyManualDeviceOverride(AudioFlow flow)
+    {
+        lock (_sync)
+        {
+            if (!_isStarted || _currentDecision.ProfileId is null)
+            {
+                return;
+            }
+
+            var multimediaSlot = MapDeviceSlotKey(flow, AudioRole.Multimedia);
+            var commsSlot = MapDeviceSlotKey(flow, AudioRole.Communications);
+            var added = _userOverriddenSlots.Add(multimediaSlot);
+            added |= _userOverriddenSlots.Add(commsSlot);
+
+            if (added)
+            {
+                _activityLog.Info($"Manual Live Mixer {flow} default device change recorded; slot protected while active profile holds.");
+            }
+        }
+    }
+
+    public void NotifyManualDeviceOverride(AudioFlow flow, AudioRole role)
+    {
+        lock (_sync)
+        {
+            if (!_isStarted || _currentDecision.ProfileId is null)
+            {
+                return;
+            }
+
+            var slotKey = MapDeviceSlotKey(flow, role);
+            if (_userOverriddenSlots.Add(slotKey))
+            {
+                _activityLog.Info($"Manual Live Mixer {flow} ({role}) default device change recorded; slot protected while active profile holds.");
+            }
+        }
+    }
+
+    public void NotifyManualMasterVolumeOverride(AudioFlow flow)
+    {
+        lock (_sync)
+        {
+            if (!_isStarted || _currentDecision.ProfileId is null)
+            {
+                return;
+            }
+
+            var slotKey = flow == AudioFlow.Render ? AudioSlotKeys.MasterRender : AudioSlotKeys.MasterCapture;
+            if (_userOverriddenSlots.Add(slotKey))
+            {
+                _activityLog.Info($"Manual Live Mixer master {flow} volume change recorded; slot protected while active profile holds.");
+            }
+        }
+    }
+
+    public void NotifyManualSessionVolumeOverride(string sessionInstanceId)
+    {
+        if (string.IsNullOrEmpty(sessionInstanceId))
+        {
+            return;
+        }
+
+        lock (_sync)
+        {
+            if (!_isStarted || _currentDecision.ProfileId is null)
+            {
+                return;
+            }
+
+            if (_userOverriddenSessionKeys.Add(sessionInstanceId))
+            {
+                _activityLog.Info($"Manual Live Mixer session volume change recorded for '{sessionInstanceId}'; session will be preserved during unwind.");
+            }
+        }
     }
 
     public void Dispose()
@@ -383,6 +475,12 @@ public sealed class AutomationCoordinator : IDisposable
 
             _triggerState.UpdateRunningExes(runningExes);
             EvaluateAndApplyLocked(out switchedArgs, out stateChanged);
+
+            if (_config.PendingRouteResets.Count > 0 &&
+                TryApplyPendingRouteResetsForLiveSessionsLocked(NormalizeExeSet(runningExes)))
+            {
+                stateChanged = true;
+            }
         }
 
         RaiseEvents(switchedArgs, stateChanged);
@@ -698,15 +796,24 @@ public sealed class AutomationCoordinator : IDisposable
         }
 
         var activeExes = new HashSet<string>(StringComparer.Ordinal);
+        var createdSessionSeen = false;
+        var stateChangeSeen = false;
 
         foreach (var session in sessions)
         {
-            var isActive = stateChange is not null &&
-                           string.Equals(session.SessionInstanceId, stateChange.SessionInstanceId, StringComparison.Ordinal)
-                ? stateChange.IsActive
-                : session.IsActive;
+            if (createdSession is not null &&
+                string.Equals(session.SessionInstanceId, createdSession.SessionInstanceId, StringComparison.Ordinal))
+            {
+                createdSessionSeen = true;
+            }
 
-            if (isActive)
+            if (stateChange is not null &&
+                string.Equals(session.SessionInstanceId, stateChange.SessionInstanceId, StringComparison.Ordinal))
+            {
+                stateChangeSeen = true;
+            }
+
+            if (session.IsActive)
             {
                 var normalized = ExeNameNormalizer.Normalize(session.ExeName);
                 if (!string.IsNullOrEmpty(normalized))
@@ -716,7 +823,7 @@ public sealed class AutomationCoordinator : IDisposable
             }
         }
 
-        if (createdSession is not null && createdSession.IsActive)
+        if (!createdSessionSeen && createdSession is not null && createdSession.IsActive)
         {
             var normalized = ExeNameNormalizer.Normalize(createdSession.ExeName);
             if (!string.IsNullOrEmpty(normalized))
@@ -725,7 +832,363 @@ public sealed class AutomationCoordinator : IDisposable
             }
         }
 
+        if (!stateChangeSeen && stateChange is not null && stateChange.IsActive)
+        {
+            var normalized = ExeNameNormalizer.Normalize(stateChange.ExeName);
+            if (!string.IsNullOrEmpty(normalized))
+            {
+                activeExes.Add(normalized);
+            }
+        }
+
         _triggerState.UpdateActiveAudioSessions(activeExes);
+    }
+
+    private void ApplyConfigUpdateLocked(
+        AppConfig updatedConfig,
+        bool mergeLivePendingResets,
+        out ProfileSwitchedEventArgs? switchedArgs)
+    {
+        switchedArgs = null;
+
+        var candidatePending = mergeLivePendingResets && _configLoaded
+            ? MergePendingRouteResets(_config.PendingRouteResets, updatedConfig.PendingRouteResets)
+            : updatedConfig.PendingRouteResets.Select(r => r with { }).ToList();
+
+        var candidateConfig = new AppConfig(
+            updatedConfig.Profiles.Select(CloneProfile).ToList(),
+            updatedConfig.Rules.Select(CloneRule).ToList(),
+            CloneSettings(updatedConfig.Settings),
+            candidatePending);
+
+        // Persist before mutating in-memory state so a save error never corrupts live coordinator state.
+        _configStore.Save(candidateConfig);
+
+        var previousConfig = _config;
+        var previousDecision = _currentDecision;
+
+        _config = candidateConfig;
+        _configLoaded = true;
+
+        if (_manualLockedProfileId is Guid lockedId &&
+            !_config.Profiles.Any(p => p.Id == lockedId))
+        {
+            _manualLockedProfileId = null;
+        }
+
+        if (!_isStarted)
+        {
+            return;
+        }
+
+        UpdateProcessMonitorStateLocked();
+        var kind = EvaluateAndApplyLocked(out switchedArgs, out _);
+
+        if (kind == TransitionKind.NoChange &&
+            !_isPaused &&
+            _currentDecision.ProfileId is Guid activePid)
+        {
+            var oldProfile = FindProfile(previousConfig, activePid);
+            var newProfile = FindProfile(_config, activePid);
+            var triggerExeChanged = !string.Equals(
+                previousDecision.TriggerExeName,
+                _currentDecision.TriggerExeName,
+                StringComparison.Ordinal);
+
+            if (newProfile is not null &&
+                (oldProfile is null || !AreProfilesAudioEquivalent(oldProfile, newProfile) || triggerExeChanged))
+            {
+                var pendingBefore = _config.PendingRouteResets.ToArray();
+
+                _executionEngine.ReapplyActiveProfile(
+                    _currentDecision,
+                    _config,
+                    _userOverriddenSessionKeys);
+
+                _userOverriddenSlots.Clear();
+                _userOverriddenSessionKeys.Clear();
+
+                if (!pendingBefore.SequenceEqual(_config.PendingRouteResets))
+                {
+                    TrySaveConfig(_config);
+                    UpdateProcessMonitorStateLocked();
+                }
+
+                switchedArgs = new ProfileSwitchedEventArgs(
+                    newProfile.Name,
+                    "Profile updated",
+                    _currentDecision.TriggerExeName,
+                    ResolveActiveOutputFriendlyName());
+            }
+        }
+    }
+
+    private bool TryApplyPendingRouteResetsForLiveSessionsLocked(IReadOnlySet<string>? filterExes = null)
+    {
+        if (_config.PendingRouteResets.Count == 0)
+        {
+            return false;
+        }
+
+        var sessions = SafeGetAudioSessions();
+        if (sessions is null || sessions.Count == 0)
+        {
+            return false;
+        }
+
+        var currentActiveProfile = FindProfile(_config, _currentDecision.ProfileId);
+        var modified = false;
+
+        foreach (var session in sessions)
+        {
+            if (_config.PendingRouteResets.Count == 0)
+            {
+                break;
+            }
+
+            if (filterExes is not null)
+            {
+                var normalized = ExeNameNormalizer.Normalize(session.ExeName);
+                if (string.IsNullOrEmpty(normalized) || !filterExes.Contains(normalized))
+                {
+                    continue;
+                }
+            }
+
+            if (_executionEngine.TryApplyPendingRouteResetsForSession(session, _config, currentActiveProfile))
+            {
+                modified = true;
+            }
+        }
+
+        if (modified)
+        {
+            TrySaveConfig(_config);
+            UpdateProcessMonitorStateLocked();
+        }
+
+        return modified;
+    }
+
+    private static HashSet<string> NormalizeExeSet(IEnumerable<string> exes)
+    {
+        var normalized = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var exe in exes)
+        {
+            var value = ExeNameNormalizer.Normalize(exe);
+            if (!string.IsNullOrEmpty(value))
+            {
+                normalized.Add(value);
+            }
+        }
+
+        return normalized;
+    }
+
+    private static List<PendingRouteReset> MergePendingRouteResets(
+        IReadOnlyList<PendingRouteReset> liveResets,
+        IReadOnlyList<PendingRouteReset> incomingResets)
+    {
+        var merged = new List<PendingRouteReset>(liveResets.Count + incomingResets.Count);
+        var seen = new HashSet<(string Exe, AudioFlow Flow)>();
+
+        foreach (var reset in liveResets)
+        {
+            var key = (ExeNameNormalizer.Normalize(reset.ExeName), reset.Flow);
+            if (seen.Add(key))
+            {
+                merged.Add(reset with { });
+            }
+        }
+
+        foreach (var reset in incomingResets)
+        {
+            var key = (ExeNameNormalizer.Normalize(reset.ExeName), reset.Flow);
+            if (seen.Add(key))
+            {
+                merged.Add(reset with { });
+            }
+        }
+
+        return merged;
+    }
+
+    private static bool AreProfilesAudioEquivalent(AudioProfile left, AudioProfile right)
+    {
+        return AreDeviceRoleTargetsEqual(left.DefaultRenderTarget, right.DefaultRenderTarget) &&
+               AreDeviceRoleTargetsEqual(left.DefaultCaptureTarget, right.DefaultCaptureTarget) &&
+               left.MasterRenderVolume == right.MasterRenderVolume &&
+               left.MasterRenderMute == right.MasterRenderMute &&
+               left.MasterCaptureVolume == right.MasterCaptureVolume &&
+               left.MasterCaptureMute == right.MasterCaptureMute &&
+               AreAppDeviceRoutesEqual(left.AppDeviceRoutes, right.AppDeviceRoutes) &&
+               AreAppVolumeRulesEqual(left.AppVolumeRules, right.AppVolumeRules) &&
+               left.WildcardDucking.Enabled == right.WildcardDucking.Enabled &&
+               left.WildcardDucking.VolumePercent == right.WildcardDucking.VolumePercent &&
+               left.WildcardDucking.Mute == right.WildcardDucking.Mute;
+    }
+
+    private static bool AreDeviceRoleTargetsEqual(DeviceRoleTarget left, DeviceRoleTarget right)
+    {
+        return left.Mode == right.Mode &&
+               left.Scope == right.Scope &&
+               AreFallbacksEqual(left.PrimaryDevices, right.PrimaryDevices) &&
+               AreFallbacksEqual(left.CommunicationsDevices, right.CommunicationsDevices);
+    }
+
+    private static bool AreFallbacksEqual(
+        IReadOnlyList<DeviceFallbackEntry> left,
+        IReadOnlyList<DeviceFallbackEntry> right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < left.Count; i++)
+        {
+            if (!string.Equals(left[i].DeviceId, right[i].DeviceId, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool AreAppDeviceRoutesEqual(
+        IReadOnlyList<AppDeviceRoute> left,
+        IReadOnlyList<AppDeviceRoute> right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < left.Count; i++)
+        {
+            var a = left[i];
+            var b = right[i];
+            if (!string.Equals(
+                    ExeNameNormalizer.Normalize(a.ExeName),
+                    ExeNameNormalizer.Normalize(b.ExeName),
+                    StringComparison.Ordinal) ||
+                a.ResetRenderToSystemDefault != b.ResetRenderToSystemDefault ||
+                a.ResetCaptureToSystemDefault != b.ResetCaptureToSystemDefault ||
+                !AreFallbacksEqual(a.RenderFallbackDevices, b.RenderFallbackDevices) ||
+                !AreFallbacksEqual(a.CaptureFallbackDevices, b.CaptureFallbackDevices))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool AreAppVolumeRulesEqual(
+        IReadOnlyList<AppVolumeRule> left,
+        IReadOnlyList<AppVolumeRule> right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < left.Count; i++)
+        {
+            var a = left[i];
+            var b = right[i];
+            if (!string.Equals(
+                    ExeNameNormalizer.Normalize(a.ExeName),
+                    ExeNameNormalizer.Normalize(b.ExeName),
+                    StringComparison.Ordinal) ||
+                a.VolumePercent != b.VolumePercent ||
+                a.Mute != b.Mute)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static AppConfig CloneConfig(AppConfig source)
+    {
+        return new AppConfig(
+            source.Profiles.Select(CloneProfile).ToList(),
+            source.Rules.Select(CloneRule).ToList(),
+            CloneSettings(source.Settings),
+            source.PendingRouteResets.Select(r => r with { }).ToList());
+    }
+
+    private static AutomationRule CloneRule(AutomationRule source)
+    {
+        return new AutomationRule(
+            source.Id,
+            source.Name,
+            source.Enabled,
+            source.PriorityOrder,
+            source.TargetExeName,
+            source.TriggerMode,
+            source.ProfileId);
+    }
+
+    private static AudioProfile CloneProfile(AudioProfile source)
+    {
+        return new AudioProfile
+        {
+            Id = source.Id,
+            Name = source.Name,
+            DefaultRenderTarget = CloneDeviceRoleTarget(source.DefaultRenderTarget),
+            DefaultCaptureTarget = CloneDeviceRoleTarget(source.DefaultCaptureTarget),
+            MasterRenderVolume = source.MasterRenderVolume,
+            MasterRenderMute = source.MasterRenderMute,
+            MasterCaptureVolume = source.MasterCaptureVolume,
+            MasterCaptureMute = source.MasterCaptureMute,
+            AppDeviceRoutes = source.AppDeviceRoutes.Select(r => new AppDeviceRoute
+            {
+                ExeName = r.ExeName,
+                ResetRenderToSystemDefault = r.ResetRenderToSystemDefault,
+                RenderFallbackDevices = r.RenderFallbackDevices.Select(d => d with { }).ToList(),
+                ResetCaptureToSystemDefault = r.ResetCaptureToSystemDefault,
+                CaptureFallbackDevices = r.CaptureFallbackDevices.Select(d => d with { }).ToList()
+            }).ToList(),
+            AppVolumeRules = source.AppVolumeRules.Select(v => new AppVolumeRule(
+                v.ExeName,
+                v.VolumePercent,
+                v.Mute)).ToList(),
+            WildcardDucking = new WildcardDuckingConfig(
+                source.WildcardDucking.Enabled,
+                source.WildcardDucking.VolumePercent,
+                source.WildcardDucking.Mute)
+        };
+    }
+
+    private static DeviceRoleTarget CloneDeviceRoleTarget(DeviceRoleTarget? source)
+    {
+        if (source is null)
+        {
+            return new DeviceRoleTarget();
+        }
+
+        return new DeviceRoleTarget(
+            source.Mode,
+            source.Scope,
+            source.PrimaryDevices.Select(d => d with { }).ToList(),
+            source.CommunicationsDevices.Select(d => d with { }).ToList());
+    }
+
+    private static AppSettings CloneSettings(AppSettings source)
+    {
+        return new AppSettings
+        {
+            RevertMode = source.RevertMode,
+            DefaultProfileId = source.DefaultProfileId,
+            ForegroundDebounceMs = source.ForegroundDebounceMs,
+            ShowToastNotifications = source.ShowToastNotifications,
+            StartWithWindows = source.StartWithWindows,
+            MinimizeToTrayOnClose = source.MinimizeToTrayOnClose
+        };
     }
 
     private void RaiseEvents(ProfileSwitchedEventArgs? switchedArgs, bool stateChanged)

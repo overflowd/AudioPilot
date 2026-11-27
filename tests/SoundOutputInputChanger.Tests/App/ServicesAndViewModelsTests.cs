@@ -1,4 +1,5 @@
 using System.Collections.Specialized;
+using System.IO;
 using SoundOutputInputChanger.App.Services;
 using SoundOutputInputChanger.App.ViewModels;
 using SoundOutputInputChanger.Core.Engine;
@@ -14,8 +15,18 @@ public class ServicesAndViewModelsTests
     {
         private AppConfig _config = config;
 
+        public Exception? SaveException { get; set; }
+
         public AppConfig Load() => _config;
-        public void Save(AppConfig config) => _config = config;
+        public void Save(AppConfig config)
+        {
+            if (SaveException is not null)
+            {
+                throw SaveException;
+            }
+
+            _config = config;
+        }
     }
 
     private sealed class StubForegroundMonitor : IForegroundWindowMonitor
@@ -899,5 +910,325 @@ public class ServicesAndViewModelsTests
         Assert.Empty(backend.SetSessionVolumeCalls);
         Assert.Equal(workProfile.Id, settingsVm.DefaultProfileId);
         Assert.Equal(workProfile.Id, coordinator.Config.Settings.DefaultProfileId);
+    }
+
+    [Fact]
+    public void RulesViewModel_UnsavedEdits_SurviveDefaultProfileChangeAndLiveMixerCapture()
+    {
+        var defaultProfile = new AudioProfile { Name = "Default" };
+        var gamingProfile = new AudioProfile { Name = "Gaming" };
+        var config = new AppConfig(
+            [defaultProfile, gamingProfile],
+            [],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            []);
+
+        var backend = new FakeAudioBackend();
+        backend.AddDevice(new AudioDeviceInfo("dev-speakers", "Speakers", AudioFlow.Render, IsActive: true));
+        backend.SetInitialDefaultDeviceAllRoles(AudioFlow.Render, "dev-speakers");
+
+        var configStore = new InMemoryConfigStore(config);
+        var fgMonitor = new StubForegroundMonitor();
+        var procMonitor = new StubProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+        var startupService = new StubStartupService();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        var rulesVm = new RulesViewModel(coordinator, backend);
+        using var settingsVm = new SettingsViewModel(
+            coordinator,
+            log,
+            startupService,
+            () => rulesVm.NotifyDefaultProfileChanged());
+        using var mixerVm = new LiveMixerViewModel(
+            coordinator,
+            backend,
+            profile =>
+            {
+                rulesVm.MergeCapturedProfile(profile);
+                settingsVm.RefreshFromCoordinator();
+            });
+
+        // Create unsaved edits in RulesViewModel.
+        var unsavedRule = rulesVm.AddRule("Unsaved Rule", "obs64.exe", TriggerMode.ProcessRunning, gamingProfile.Id);
+        rulesVm.SelectedProfileName = "Gaming Unsaved";
+        Assert.True(rulesVm.HasUnsavedChanges);
+
+        // Changing DefaultProfileId in Settings must NOT wipe unsaved RulesViewModel edits.
+        settingsVm.DefaultProfileId = gamingProfile.Id;
+
+        Assert.True(rulesVm.HasUnsavedChanges);
+        Assert.Contains(rulesVm.Rules, r => r.Id == unsavedRule.Id && r.Name == "Unsaved Rule");
+        Assert.Equal("Gaming Unsaved", rulesVm.SelectedProfileName);
+        Assert.Equal(gamingProfile.Id, rulesVm.DefaultProfileId);
+        Assert.True(rulesVm.IsSelectedProfileDefault);
+        Assert.False(rulesVm.CanDeleteSelectedProfile);
+
+        // Saving a live profile from LiveMixer must merge it without wiping unsaved edits.
+        var captured = mixerVm.SaveCurrentStateAsProfile("Captured Live");
+
+        Assert.True(rulesVm.HasUnsavedChanges);
+        Assert.Contains(rulesVm.Rules, r => r.Id == unsavedRule.Id && r.Name == "Unsaved Rule");
+        Assert.Equal("Gaming Unsaved", rulesVm.SelectedProfileName);
+        Assert.Contains(rulesVm.Profiles, p => p.Id == captured.Id && p.Name == "Captured Live");
+        Assert.Contains(rulesVm.ProfileItems, p => p.Id == captured.Id && p.Name == "Captured Live");
+    }
+
+    [Fact]
+    public void ViewModels_WhenConfigSaveThrows_SurfaceErrorMessageWithoutThrowing()
+    {
+        var defaultProfile = new AudioProfile { Name = "Default" };
+        var config = new AppConfig(
+            [defaultProfile],
+            [],
+            new AppSettings { DefaultProfileId = defaultProfile.Id, MinimizeToTrayOnClose = true },
+            []);
+
+        var backend = new FakeAudioBackend();
+        backend.AddDevice(new AudioDeviceInfo("dev-speakers", "Speakers", AudioFlow.Render, IsActive: true));
+        backend.SetInitialDefaultDeviceAllRoles(AudioFlow.Render, "dev-speakers");
+
+        var configStore = new InMemoryConfigStore(config);
+        var fgMonitor = new StubForegroundMonitor();
+        var procMonitor = new StubProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+        var startupService = new StubStartupService();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        var rulesVm = new RulesViewModel(coordinator, backend);
+        using var mixerVm = new LiveMixerViewModel(coordinator, backend);
+        using var settingsVm = new SettingsViewModel(coordinator, log, startupService);
+
+        configStore.SaveException = new IOException("Read-only filesystem");
+
+        rulesVm.AddRule("Test", "app.exe", TriggerMode.ProcessRunning, defaultProfile.Id);
+        rulesVm.SaveChangesCommand.Execute(null);
+        Assert.True(rulesVm.HasUnsavedChanges);
+        Assert.Contains("Failed to save changes", rulesVm.SaveStatusText);
+
+        mixerVm.NewProfileName = "Blocked Profile";
+        mixerVm.SaveCurrentStateAsProfileCommand.Execute(null);
+        Assert.Contains("Failed to save profile", mixerVm.StatusMessage);
+
+        settingsVm.MinimizeToTrayOnClose = false;
+        Assert.Contains("Failed to save settings", settingsVm.StatusMessage);
+        Assert.True(settingsVm.MinimizeToTrayOnClose);
+    }
+
+    [Fact]
+    public void LiveMixerViewModel_UnrelatedSessionChange_PreservesExistingSessionInstanceAndDeviceCollections()
+    {
+        var defaultProfile = new AudioProfile { Name = "Default" };
+        var config = new AppConfig(
+            [defaultProfile],
+            [],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            []);
+
+        var backend = new FakeAudioBackend();
+        backend.AddDevice(new AudioDeviceInfo("dev-speakers", "Speakers", AudioFlow.Render, IsActive: true));
+        backend.AddDevice(new AudioDeviceInfo("dev-mic", "USB Mic", AudioFlow.Capture, IsActive: true));
+        backend.SetInitialDefaultDeviceAllRoles(AudioFlow.Render, "dev-speakers");
+        backend.SetInitialDefaultDeviceAllRoles(AudioFlow.Capture, "dev-mic");
+        backend.AddSession(new AudioSessionInfo(
+            "sess-chrome",
+            2001,
+            "chrome.exe",
+            "Chrome",
+            AudioFlow.Render,
+            "dev-speakers",
+            IsActive: true,
+            VolumePercent: 70,
+            Mute: false));
+
+        var configStore = new InMemoryConfigStore(config);
+        var fgMonitor = new StubForegroundMonitor();
+        var procMonitor = new StubProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        using var vm = new LiveMixerViewModel(coordinator, backend);
+        var originalChromeItem = Assert.Single(vm.ActiveSessions);
+
+        var deviceCollectionChangeCount = 0;
+        vm.RenderDevices.CollectionChanged += (_, _) => deviceCollectionChangeCount++;
+        vm.CaptureDevices.CollectionChanged += (_, _) => deviceCollectionChangeCount++;
+        vm.RenderRoutingOptions.CollectionChanged += (_, _) => deviceCollectionChangeCount++;
+        vm.CaptureRoutingOptions.CollectionChanged += (_, _) => deviceCollectionChangeCount++;
+
+        // An unrelated session appears and then disappears.
+        backend.RaiseSessionCreated(new AudioSessionInfo(
+            "sess-discord",
+            2002,
+            "discord.exe",
+            "Discord",
+            AudioFlow.Render,
+            "dev-speakers",
+            IsActive: true,
+            VolumePercent: 90,
+            Mute: false));
+
+        Assert.Equal(2, vm.ActiveSessions.Count);
+        Assert.Same(originalChromeItem, vm.ActiveSessions.Single(s => s.SessionInstanceId == "sess-chrome"));
+
+        backend.RemoveSession("sess-discord");
+        vm.Refresh();
+
+        var remaining = Assert.Single(vm.ActiveSessions);
+        Assert.Same(originalChromeItem, remaining);
+        Assert.Equal(0, deviceCollectionChangeCount);
+    }
+
+    [Fact]
+    public void LiveMixerViewModel_ManualEdits_RegisterManualOverridesInCoordinator()
+    {
+        var defaultProfile = new AudioProfile { Name = "Default" };
+        var meetingProfile = new AudioProfile
+        {
+            Name = "Meeting",
+            DefaultRenderTarget = new DeviceRoleTarget(
+                DeviceTargetMode.SetDevice,
+                RoleScope.Both,
+                primaryDevices:
+                [
+                    new DeviceFallbackEntry("dev-headset", "Headset"),
+                    new DeviceFallbackEntry("dev-speakers", "Speakers")
+                ]),
+            WildcardDucking = new WildcardDuckingConfig(enabled: true, volumePercent: 20, mute: false)
+        };
+        var zoomRule = new AutomationRule(
+            Guid.NewGuid(),
+            "Zoom Meeting",
+            enabled: true,
+            priorityOrder: 0,
+            targetExeName: "zoom.exe",
+            triggerMode: TriggerMode.ActiveAudioSession,
+            profileId: meetingProfile.Id);
+
+        var config = new AppConfig(
+            [defaultProfile, meetingProfile],
+            [zoomRule],
+            new AppSettings { DefaultProfileId = defaultProfile.Id, RevertMode = RevertMode.DefaultProfile },
+            []);
+
+        var backend = new FakeAudioBackend();
+        backend.AddDevice(new AudioDeviceInfo("dev-headset", "Headset", AudioFlow.Render, IsActive: false));
+        backend.AddDevice(new AudioDeviceInfo("dev-speakers", "Speakers", AudioFlow.Render, IsActive: true));
+        backend.AddDevice(new AudioDeviceInfo("dev-monitor", "Monitor", AudioFlow.Render, IsActive: true));
+        backend.SetInitialDefaultDeviceAllRoles(AudioFlow.Render, "dev-speakers");
+        backend.AddSession(new AudioSessionInfo("sess-zoom", 1001, "zoom.exe", "Zoom", AudioFlow.Render, "dev-speakers", IsActive: true, VolumePercent: 100, Mute: false));
+        backend.AddSession(new AudioSessionInfo("sess-spotify", 2001, "spotify.exe", "Spotify", AudioFlow.Render, "dev-speakers", IsActive: true, VolumePercent: 80, Mute: false));
+
+        var configStore = new InMemoryConfigStore(config);
+        var fgMonitor = new StubForegroundMonitor();
+        var procMonitor = new StubProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        using var mixerVm = new LiveMixerViewModel(coordinator, backend);
+        Assert.Equal("dev-speakers", mixerVm.SelectedDefaultRenderId);
+        var spotifyVm = mixerVm.ActiveSessions.Single(s => s.SessionInstanceId == "sess-spotify");
+        Assert.Equal(20, spotifyVm.VolumePercent);
+
+        // User edits default render device and spotify volume directly inside Live Mixer.
+        mixerVm.SelectedDefaultRenderId = "dev-monitor";
+        spotifyVm.VolumePercent = 65;
+
+        backend.ClearCallHistory();
+
+        // Headset reconnects -> hotplug must respect Live Mixer's manual render device override.
+        backend.RaiseDeviceTopologyChanged("dev-headset", AudioFlow.Render, isActive: true);
+        Assert.Empty(backend.SetDefaultDeviceCalls);
+        Assert.Equal("dev-monitor", backend.GetDefaultDeviceId(AudioFlow.Render, AudioRole.Multimedia));
+
+        // Meeting ends -> unwind must preserve Live Mixer's manual spotify volume override.
+        backend.RaiseSessionStateChanged("sess-zoom", 1001, "zoom.exe", AudioFlow.Render, isActive: false);
+        Assert.Equal(65, backend.GetSession("sess-spotify")!.VolumePercent);
+    }
+
+    [Fact]
+    public void LiveMixerViewModel_CoordinatorProfileSwitched_RefreshesLiveMixerUi()
+    {
+        var defaultProfile = new AudioProfile { Name = "Default" };
+        var meetingProfile = new AudioProfile
+        {
+            Name = "Meeting",
+            DefaultRenderTarget = new DeviceRoleTarget(
+                DeviceTargetMode.SetDevice,
+                RoleScope.Both,
+                primaryDevices: [new DeviceFallbackEntry("dev-headset", "Headset")]),
+            MasterRenderVolume = 50,
+            MasterRenderMute = false,
+            WildcardDucking = new WildcardDuckingConfig(enabled: true, volumePercent: 25, mute: false)
+        };
+        var zoomRule = new AutomationRule(
+            Guid.NewGuid(),
+            "Zoom Meeting",
+            enabled: true,
+            priorityOrder: 0,
+            targetExeName: "zoom.exe",
+            triggerMode: TriggerMode.ActiveAudioSession,
+            profileId: meetingProfile.Id);
+
+        var config = new AppConfig(
+            [defaultProfile, meetingProfile],
+            [zoomRule],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            []);
+
+        var backend = new FakeAudioBackend();
+        backend.AddDevice(new AudioDeviceInfo("dev-headset", "Headset", AudioFlow.Render, IsActive: true));
+        backend.AddDevice(new AudioDeviceInfo("dev-speakers", "Speakers", AudioFlow.Render, IsActive: true));
+        backend.SetInitialDefaultDeviceAllRoles(AudioFlow.Render, "dev-speakers");
+        backend.SetInitialMasterVolume(AudioFlow.Render, 80, mute: false);
+        backend.AddSession(new AudioSessionInfo("sess-spotify", 2001, "spotify.exe", "Spotify", AudioFlow.Render, "dev-speakers", IsActive: true, VolumePercent: 90, Mute: false));
+
+        var configStore = new InMemoryConfigStore(config);
+        var fgMonitor = new StubForegroundMonitor();
+        var procMonitor = new StubProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        using var mixerVm = new LiveMixerViewModel(coordinator, backend);
+        var spotifyVm = Assert.Single(mixerVm.ActiveSessions);
+        Assert.Equal("dev-speakers", mixerVm.SelectedDefaultRenderId);
+        Assert.Equal(80, mixerVm.MasterRenderVolume);
+        Assert.Equal(90, spotifyVm.VolumePercent);
+
+        // Automated profile switch via coordinator must refresh LiveMixer UI in place.
+        coordinator.SetManualLock(meetingProfile.Id);
+
+        Assert.Equal("dev-headset", mixerVm.SelectedDefaultRenderId);
+        Assert.Equal(50, mixerVm.MasterRenderVolume);
+        Assert.Same(spotifyVm, Assert.Single(mixerVm.ActiveSessions));
+        Assert.Equal(25, spotifyVm.VolumePercent);
+    }
+
+    [Fact]
+    public void ToastNotificationService_FormatsAumidRegistrySubKeyWithoutTouchingRegistryWhenDisabled()
+    {
+        var log = new InMemoryActivityLog();
+        var service = new ToastNotificationService("SoundOutputInputChanger", log, registerAumid: false);
+
+        Assert.NotNull(service);
+        Assert.Equal(
+            @"Software\Classes\AppUserModelId\SoundOutputInputChanger",
+            ToastNotificationService.GetAumidRegistrySubKey("SoundOutputInputChanger"));
+        Assert.Empty(log.Entries);
     }
 }

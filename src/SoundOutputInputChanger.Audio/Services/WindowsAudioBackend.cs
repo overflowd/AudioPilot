@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Threading.Channels;
 using SoundOutputInputChanger.Audio.Interop;
 using SoundOutputInputChanger.Core.Models;
 using SoundOutputInputChanger.Core.Services;
@@ -27,6 +28,8 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
     private readonly Dictionary<string, AudioFlow> _knownDeviceFlows = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, EndpointSessionSubscription> _endpointSessionSubs = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, SessionEventSubscription> _sessionSubs = new(StringComparer.Ordinal);
+    private readonly Channel<Action> _callbackChannel = Channel.CreateUnbounded<Action>(
+        new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
 
     private IMMDeviceEnumerator? _deviceEnumerator;
     private EndpointNotificationClient? _notificationClient;
@@ -40,10 +43,12 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
         _resolver = resolver ?? throw new ArgumentNullException(nameof(resolver));
         _log = log ?? throw new ArgumentNullException(nameof(log));
 
+        _ = Task.Run(ProcessCallbacksAsync);
+
         try
         {
             // Initialize all long-lived Core Audio / WinRT COM objects in the MTA so STA callers
-            // (e.g., WPF UI thread) cannot deadlock with MTA ThreadPool callback handlers on _comSync.
+            // (e.g., WPF UI thread) cannot deadlock with MTA callback handlers on _comSync.
             RunOnMta(InitializeComOnMta);
         }
         catch
@@ -373,7 +378,33 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
             return;
         }
 
+        _callbackChannel.Writer.TryComplete();
         RunOnMta(DisposeComResources);
+    }
+
+    private bool EnqueueCallback(Action work)
+    {
+        if (IsDisposed)
+        {
+            return false;
+        }
+
+        return _callbackChannel.Writer.TryWrite(work);
+    }
+
+    private async Task ProcessCallbacksAsync()
+    {
+        await foreach (Action callback in _callbackChannel.Reader.ReadAllAsync().ConfigureAwait(false))
+        {
+            try
+            {
+                callback();
+            }
+            catch
+            {
+                // Keep sequential callback dispatch resilient to individual callback errors.
+            }
+        }
     }
 
     private void DisposeComResources()
@@ -1681,7 +1712,7 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
             if (!_owner.IsDisposed)
             {
                 bool isActive = dwNewState == DeviceState.Active;
-                ThreadPool.QueueUserWorkItem(_ => _owner.OnDeviceTopologyChangedAsync(pwstrDeviceId, isActive));
+                _owner.EnqueueCallback(() => _owner.OnDeviceTopologyChangedAsync(pwstrDeviceId, isActive));
             }
 
             return 0;
@@ -1691,7 +1722,7 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
         {
             if (!_owner.IsDisposed)
             {
-                ThreadPool.QueueUserWorkItem(_ => _owner.OnDeviceTopologyChangedAsync(pwstrDeviceId, isActive: true));
+                _owner.EnqueueCallback(() => _owner.OnDeviceTopologyChangedAsync(pwstrDeviceId, isActive: true));
             }
 
             return 0;
@@ -1701,7 +1732,7 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
         {
             if (!_owner.IsDisposed)
             {
-                ThreadPool.QueueUserWorkItem(_ => _owner.OnDeviceTopologyChangedAsync(pwstrDeviceId, isActive: false));
+                _owner.EnqueueCallback(() => _owner.OnDeviceTopologyChangedAsync(pwstrDeviceId, isActive: false));
             }
 
             return 0;
@@ -1711,7 +1742,7 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
         {
             if (!_owner.IsDisposed)
             {
-                ThreadPool.QueueUserWorkItem(_ => _owner.OnDefaultDeviceChangedAsync(flow, role, pwstrDefaultDeviceId));
+                _owner.EnqueueCallback(() => _owner.OnDefaultDeviceChangedAsync(flow, role, pwstrDefaultDeviceId));
             }
 
             return 0;
@@ -1752,7 +1783,7 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
 
                 int volumePercent = ScalarToPercent(data.fMasterVolume);
                 bool mute = data.bMuted;
-                ThreadPool.QueueUserWorkItem(_ => _owner.OnExternalMasterVolumeChangedAsync(_flow, volumePercent, mute));
+                _owner.EnqueueCallback(() => _owner.OnExternalMasterVolumeChangedAsync(_flow, volumePercent, mute));
             }
             catch
             {
@@ -1783,13 +1814,11 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
                 return 0;
             }
 
-            if (_owner.IsDisposed)
+            if (!_owner.EnqueueCallback(() => _owner.OnSessionCreatedAsync(newSession, _flow, _deviceId)))
             {
                 SafeReleaseComObject(newSession);
-                return 0;
             }
 
-            ThreadPool.QueueUserWorkItem(_ => _owner.OnSessionCreatedAsync(newSession, _flow, _deviceId));
             return 0;
         }
     }
@@ -1828,7 +1857,7 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
             }
 
             int volumePercent = ScalarToPercent(newVolume);
-            ThreadPool.QueueUserWorkItem(_ => _owner.OnExternalSessionVolumeChangedAsync(
+            _owner.EnqueueCallback(() => _owner.OnExternalSessionVolumeChangedAsync(
                 _sessionInstanceId,
                 _processId,
                 _exeName,
@@ -1850,7 +1879,7 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
         {
             if (!_owner.IsDisposed)
             {
-                ThreadPool.QueueUserWorkItem(_ => _owner.OnSessionStateChangedAsync(
+                _owner.EnqueueCallback(() => _owner.OnSessionStateChangedAsync(
                     _sessionInstanceId,
                     _processId,
                     _exeName,
@@ -1865,7 +1894,7 @@ public sealed class WindowsAudioBackend : IAudioBackend, IDisposable
         {
             if (!_owner.IsDisposed)
             {
-                ThreadPool.QueueUserWorkItem(_ => _owner.OnSessionDisconnectedAsync(
+                _owner.EnqueueCallback(() => _owner.OnSessionDisconnectedAsync(
                     _sessionInstanceId,
                     _processId,
                     _exeName,

@@ -99,8 +99,10 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
 
             _defaultProfileId = value;
             OnPropertyChanged();
-            PersistSettings();
-            _onDefaultProfileChanged?.Invoke();
+            if (PersistSettings())
+            {
+                _onDefaultProfileChanged?.Invoke();
+            }
         }
     }
 
@@ -201,7 +203,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
             return;
         }
 
-        var config = _coordinator.Config;
+        var config = _coordinator.GetConfigSnapshot();
 
         _isRefreshing = true;
         try
@@ -251,9 +253,8 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasLogEntries));
     }
 
-    private void PersistSettings()
+    private bool PersistSettings()
     {
-        var current = _coordinator.Config;
         var updatedSettings = new AppSettings
         {
             RevertMode = _revertMode,
@@ -264,13 +265,22 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
             ShowToastNotifications = _showToastNotifications
         };
 
-        var updatedConfig = new AppConfig(
-            current.Profiles.ToList(),
-            current.Rules.ToList(),
-            updatedSettings,
-            current.PendingRouteResets.ToList());
-
-        _coordinator.ReloadConfig(updatedConfig);
+        try
+        {
+            _coordinator.UpdateConfig(current => new AppConfig(
+                current.Profiles.ToList(),
+                current.Rules.ToList(),
+                updatedSettings,
+                current.PendingRouteResets.ToList()));
+            StatusMessage = string.Empty;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Failed to save settings: {ex.Message}";
+            RefreshFromCoordinator();
+            return false;
+        }
     }
 
     private void OnActivityLogEntryAdded(object? sender, ActivityLogEntry entry)

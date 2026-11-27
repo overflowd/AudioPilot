@@ -1134,12 +1134,35 @@ public sealed class RulesViewModel : ObservableObject
     public RelayCommand SaveChangesCommand { get; }
     public RelayCommand RefreshDevicesCommand { get; }
 
+    public void NotifyDefaultProfileChanged()
+    {
+        OnPropertyChanged(nameof(DefaultProfileId));
+        OnPropertyChanged(nameof(IsSelectedProfileDefault));
+        OnPropertyChanged(nameof(CanDeleteSelectedProfile));
+        DeleteProfileCommand.RaiseCanExecuteChanged();
+    }
+
+    public void MergeCapturedProfile(AudioProfile profile)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+
+        if (Profiles.Any(p => p.Id == profile.Id))
+        {
+            return;
+        }
+
+        var cloned = CloneProfile(profile);
+        Profiles.Add(cloned);
+        ProfileItems.Add(new ProfileListItemViewModel(cloned));
+        RaiseProfileCommandStates();
+    }
+
     public void RefreshFromCoordinator()
     {
         var previousRuleId = _selectedRule?.Id;
         var previousProfileId = _selectedProfile?.Id;
 
-        var config = _coordinator.Config;
+        var config = _coordinator.GetConfigSnapshot();
 
         _isReloading = true;
         try
@@ -1443,14 +1466,23 @@ public sealed class RulesViewModel : ObservableObject
             }
         }
 
-        var currentConfig = _coordinator.Config;
-        var updatedConfig = new AppConfig(
-            Profiles.Select(CloneProfile).ToList(),
-            Rules.Select(CloneRule).ToList(),
-            CloneSettings(currentConfig.Settings),
-            currentConfig.PendingRouteResets.Select(r => r with { }).ToList());
+        var profilesSnapshot = Profiles.Select(CloneProfile).ToList();
+        var rulesSnapshot = Rules.Select(CloneRule).ToList();
 
-        _coordinator.ReloadConfig(updatedConfig);
+        try
+        {
+            _coordinator.UpdateConfig(current => new AppConfig(
+                profilesSnapshot,
+                rulesSnapshot,
+                CloneSettings(current.Settings),
+                current.PendingRouteResets.Select(r => r with { }).ToList()));
+        }
+        catch (Exception ex)
+        {
+            HasUnsavedChanges = true;
+            SaveStatusText = $"Failed to save changes: {ex.Message}";
+            return;
+        }
 
         foreach (var routeItem in AppRoutes)
         {

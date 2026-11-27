@@ -16,6 +16,7 @@ public sealed class LiveSessionItemViewModel : ObservableObject
     private readonly IAudioBackend _audioBackend;
     private readonly Func<bool> _isSuppressed;
     private readonly Action<string>? _reportStatus;
+    private readonly Action<string>? _onManualVolumeOverride;
 
     private int _volumePercent;
     private bool _mute;
@@ -28,13 +29,15 @@ public sealed class LiveSessionItemViewModel : ObservableObject
         Func<bool> isSuppressed,
         string? assignedRenderDeviceId,
         string? assignedCaptureDeviceId,
-        Action<string>? reportStatus = null)
+        Action<string>? reportStatus = null,
+        Action<string>? onManualVolumeOverride = null)
     {
         ArgumentNullException.ThrowIfNull(session);
 
         _audioBackend = audioBackend ?? throw new ArgumentNullException(nameof(audioBackend));
         _isSuppressed = isSuppressed ?? throw new ArgumentNullException(nameof(isSuppressed));
         _reportStatus = reportStatus;
+        _onManualVolumeOverride = onManualVolumeOverride;
 
         SessionInstanceId = session.SessionInstanceId;
         ProcessId = session.ProcessId;
@@ -202,6 +205,30 @@ public sealed class LiveSessionItemViewModel : ObservableObject
         }
     }
 
+    internal void UpdateFromSnapshot(
+        AudioSessionInfo session,
+        string? assignedRenderDeviceId,
+        string? assignedCaptureDeviceId)
+    {
+        ApplyExternalVolume(session.VolumePercent, session.Mute);
+
+        var normalizedRender = string.IsNullOrWhiteSpace(assignedRenderDeviceId) ? null : assignedRenderDeviceId;
+        if (!string.Equals(_assignedRenderDeviceId, normalizedRender, StringComparison.OrdinalIgnoreCase))
+        {
+            _assignedRenderDeviceId = normalizedRender;
+            OnPropertyChanged(nameof(AssignedRenderDeviceId));
+            OnPropertyChanged(nameof(SelectedRenderDeviceKey));
+        }
+
+        var normalizedCapture = string.IsNullOrWhiteSpace(assignedCaptureDeviceId) ? null : assignedCaptureDeviceId;
+        if (!string.Equals(_assignedCaptureDeviceId, normalizedCapture, StringComparison.OrdinalIgnoreCase))
+        {
+            _assignedCaptureDeviceId = normalizedCapture;
+            OnPropertyChanged(nameof(AssignedCaptureDeviceId));
+            OnPropertyChanged(nameof(SelectedCaptureDeviceKey));
+        }
+    }
+
     internal void NotifyRoutingSelections()
     {
         OnPropertyChanged(nameof(AssignedRenderDeviceId));
@@ -215,6 +242,7 @@ public sealed class LiveSessionItemViewModel : ObservableObject
         try
         {
             _audioBackend.SetSessionVolume(SessionInstanceId, volumePercent, mute);
+            _onManualVolumeOverride?.Invoke(SessionInstanceId);
         }
         catch (Exception ex)
         {
@@ -246,7 +274,7 @@ public sealed class LiveMixerViewModel : ObservableObject, IDisposable
 {
     private readonly AutomationCoordinator _coordinator;
     private readonly IAudioBackend _audioBackend;
-    private readonly Action? _onProfilesChanged;
+    private readonly Action<AudioProfile>? _onProfileSaved;
 
     private string? _selectedDefaultRenderId;
     private string? _selectedDefaultCaptureId;
@@ -263,14 +291,33 @@ public sealed class LiveMixerViewModel : ObservableObject, IDisposable
         AutomationCoordinator coordinator,
         IAudioBackend audioBackend,
         Action? onProfilesChanged = null)
+        : this(coordinator, audioBackend, onProfilesChanged is null ? null : _ => onProfilesChanged(), internalTag: true)
     {
+    }
+
+    public LiveMixerViewModel(
+        AutomationCoordinator coordinator,
+        IAudioBackend audioBackend,
+        Action<AudioProfile> onProfileSaved)
+        : this(coordinator, audioBackend, onProfileSaved ?? throw new ArgumentNullException(nameof(onProfileSaved)), internalTag: true)
+    {
+    }
+
+    private LiveMixerViewModel(
+        AutomationCoordinator coordinator,
+        IAudioBackend audioBackend,
+        Action<AudioProfile>? onProfileSaved,
+        bool internalTag)
+    {
+        _ = internalTag;
         _coordinator = coordinator ?? throw new ArgumentNullException(nameof(coordinator));
         _audioBackend = audioBackend ?? throw new ArgumentNullException(nameof(audioBackend));
-        _onProfilesChanged = onProfilesChanged;
+        _onProfileSaved = onProfileSaved;
 
         RefreshCommand = new RelayCommand(Refresh);
-        SaveCurrentStateAsProfileCommand = new RelayCommand(() => SaveCurrentStateAsProfile(NewProfileName));
+        SaveCurrentStateAsProfileCommand = new RelayCommand(ExecuteSaveCurrentStateAsProfileCommand);
 
+        _coordinator.ProfileSwitched += OnProfileSwitched;
         _audioBackend.ExternalSessionVolumeChanged += OnExternalSessionVolumeChanged;
         _audioBackend.ExternalMasterVolumeChanged += OnExternalMasterVolumeChanged;
         _audioBackend.ExternalDefaultDeviceChanged += OnExternalDefaultDeviceChanged;
@@ -310,7 +357,7 @@ public sealed class LiveMixerViewModel : ObservableObject, IDisposable
 
             _selectedDefaultRenderId = value;
             OnPropertyChanged();
-            ApplyDefaultDeviceAllRoles(value, "output");
+            ApplyDefaultDeviceAllRoles(value, AudioFlow.Render, "output");
         }
     }
 
@@ -331,7 +378,7 @@ public sealed class LiveMixerViewModel : ObservableObject, IDisposable
 
             _selectedDefaultCaptureId = value;
             OnPropertyChanged();
-            ApplyDefaultDeviceAllRoles(value, "input");
+            ApplyDefaultDeviceAllRoles(value, AudioFlow.Capture, "input");
         }
     }
 
@@ -457,49 +504,74 @@ public sealed class LiveMixerViewModel : ObservableObject, IDisposable
             return;
         }
 
+        bool renderDevicesChanged;
+        bool captureDevicesChanged;
+        bool renderRoutingChanged;
+        bool captureRoutingChanged;
+        bool defaultRenderChanged;
+        bool defaultCaptureChanged;
+        bool masterRenderVolumeChanged;
+        bool masterRenderMuteChanged;
+        bool masterCaptureVolumeChanged;
+        bool masterCaptureMuteChanged;
+        bool sessionCountChanged;
+
         _suppressBackendWrites = true;
         try
         {
             var activeRenderDevices = state.RenderDevices.Where(d => d.IsActive).ToList();
             var activeCaptureDevices = state.CaptureDevices.Where(d => d.IsActive).ToList();
 
-            RenderDevices.Clear();
-            foreach (var device in activeRenderDevices)
-            {
-                RenderDevices.Add(device);
-            }
+            renderDevicesChanged = ReconcileDevices(RenderDevices, activeRenderDevices);
+            captureDevicesChanged = ReconcileDevices(CaptureDevices, activeCaptureDevices);
 
-            CaptureDevices.Clear();
-            foreach (var device in activeCaptureDevices)
-            {
-                CaptureDevices.Add(device);
-            }
+            renderRoutingChanged = ReconcileDeviceOptions(RenderRoutingOptions, BuildRoutingOptions(activeRenderDevices));
+            captureRoutingChanged = ReconcileDeviceOptions(CaptureRoutingOptions, BuildRoutingOptions(activeCaptureDevices));
 
-            RenderRoutingOptions.Clear();
-            RenderRoutingOptions.Add(new DeviceOptionItem(null, "System Default"));
-            foreach (var device in activeRenderDevices)
-            {
-                RenderRoutingOptions.Add(new DeviceOptionItem(device.Id, device.FriendlyName));
-            }
-
-            CaptureRoutingOptions.Clear();
-            CaptureRoutingOptions.Add(new DeviceOptionItem(null, "System Default"));
-            foreach (var device in activeCaptureDevices)
-            {
-                CaptureRoutingOptions.Add(new DeviceOptionItem(device.Id, device.FriendlyName));
-            }
-
-            _selectedDefaultRenderId = state.DefaultRenderMultimediaId
+            var nextDefaultRenderId = state.DefaultRenderMultimediaId
                 ?? SafeGetDefaultDeviceId(AudioFlow.Render, AudioRole.Console);
-            _selectedDefaultCaptureId = state.DefaultCaptureMultimediaId
+            var nextDefaultCaptureId = state.DefaultCaptureMultimediaId
                 ?? SafeGetDefaultDeviceId(AudioFlow.Capture, AudioRole.Console);
 
-            _masterRenderVolume = Math.Clamp(state.MasterRenderVolume ?? 100, 0, 100);
-            _masterRenderMute = state.MasterRenderMute ?? false;
-            _masterCaptureVolume = Math.Clamp(state.MasterCaptureVolume ?? 100, 0, 100);
-            _masterCaptureMute = state.MasterCaptureMute ?? false;
+            defaultRenderChanged = !string.Equals(_selectedDefaultRenderId, nextDefaultRenderId, StringComparison.OrdinalIgnoreCase);
+            defaultCaptureChanged = !string.Equals(_selectedDefaultCaptureId, nextDefaultCaptureId, StringComparison.OrdinalIgnoreCase);
+            _selectedDefaultRenderId = nextDefaultRenderId;
+            _selectedDefaultCaptureId = nextDefaultCaptureId;
 
-            ActiveSessions.Clear();
+            var nextMasterRenderVolume = Math.Clamp(state.MasterRenderVolume ?? 100, 0, 100);
+            var nextMasterRenderMute = state.MasterRenderMute ?? false;
+            var nextMasterCaptureVolume = Math.Clamp(state.MasterCaptureVolume ?? 100, 0, 100);
+            var nextMasterCaptureMute = state.MasterCaptureMute ?? false;
+
+            masterRenderVolumeChanged = _masterRenderVolume != nextMasterRenderVolume;
+            masterRenderMuteChanged = _masterRenderMute != nextMasterRenderMute;
+            masterCaptureVolumeChanged = _masterCaptureVolume != nextMasterCaptureVolume;
+            masterCaptureMuteChanged = _masterCaptureMute != nextMasterCaptureMute;
+
+            _masterRenderVolume = nextMasterRenderVolume;
+            _masterRenderMute = nextMasterRenderMute;
+            _masterCaptureVolume = nextMasterCaptureVolume;
+            _masterCaptureMute = nextMasterCaptureMute;
+
+            var previousSessionCount = ActiveSessions.Count;
+            var incomingSessionIds = new HashSet<string>(
+                state.Sessions.Select(s => s.SessionInstanceId),
+                StringComparer.Ordinal);
+
+            for (var i = ActiveSessions.Count - 1; i >= 0; i--)
+            {
+                if (!incomingSessionIds.Contains(ActiveSessions[i].SessionInstanceId))
+                {
+                    ActiveSessions.RemoveAt(i);
+                }
+            }
+
+            var existingById = new Dictionary<string, LiveSessionItemViewModel>(StringComparer.Ordinal);
+            foreach (var existing in ActiveSessions)
+            {
+                existingById[existing.SessionInstanceId] = existing;
+            }
+
             foreach (var session in state.Sessions)
             {
                 var normalizedExe = ExeNameNormalizer.Normalize(session.ExeName);
@@ -520,80 +592,123 @@ public sealed class LiveMixerViewModel : ObservableObject, IDisposable
                     assignedCapture = captureRoute;
                 }
 
-                ActiveSessions.Add(new LiveSessionItemViewModel(
-                    session,
-                    _audioBackend,
-                    () => _suppressBackendWrites,
-                    assignedRender,
-                    assignedCapture,
-                    msg => StatusMessage = msg));
+                if (existingById.TryGetValue(session.SessionInstanceId, out var existingItem))
+                {
+                    existingItem.UpdateFromSnapshot(session, assignedRender, assignedCapture);
+                }
+                else
+                {
+                    var created = new LiveSessionItemViewModel(
+                        session,
+                        _audioBackend,
+                        () => _suppressBackendWrites,
+                        assignedRender,
+                        assignedCapture,
+                        msg => StatusMessage = msg,
+                        _coordinator.NotifyManualSessionVolumeOverride);
+                    ActiveSessions.Add(created);
+                    existingById[session.SessionInstanceId] = created;
+                }
             }
+
+            sessionCountChanged = ActiveSessions.Count != previousSessionCount;
         }
         finally
         {
             _suppressBackendWrites = false;
         }
 
-        OnPropertyChanged(nameof(SelectedDefaultRenderId));
-        OnPropertyChanged(nameof(SelectedDefaultCaptureId));
-        OnPropertyChanged(nameof(MasterRenderVolume));
-        OnPropertyChanged(nameof(MasterRenderVolumeLabel));
-        OnPropertyChanged(nameof(MasterRenderMute));
-        OnPropertyChanged(nameof(MasterCaptureVolume));
-        OnPropertyChanged(nameof(MasterCaptureVolumeLabel));
-        OnPropertyChanged(nameof(MasterCaptureMute));
-        OnPropertyChanged(nameof(HasActiveSessions));
-
-        foreach (var sessionItem in ActiveSessions)
+        if (defaultRenderChanged || renderDevicesChanged)
         {
-            sessionItem.NotifyRoutingSelections();
+            OnPropertyChanged(nameof(SelectedDefaultRenderId));
+        }
+
+        if (defaultCaptureChanged || captureDevicesChanged)
+        {
+            OnPropertyChanged(nameof(SelectedDefaultCaptureId));
+        }
+
+        if (masterRenderVolumeChanged)
+        {
+            OnPropertyChanged(nameof(MasterRenderVolume));
+            OnPropertyChanged(nameof(MasterRenderVolumeLabel));
+        }
+
+        if (masterRenderMuteChanged)
+        {
+            OnPropertyChanged(nameof(MasterRenderMute));
+        }
+
+        if (masterCaptureVolumeChanged)
+        {
+            OnPropertyChanged(nameof(MasterCaptureVolume));
+            OnPropertyChanged(nameof(MasterCaptureVolumeLabel));
+        }
+
+        if (masterCaptureMuteChanged)
+        {
+            OnPropertyChanged(nameof(MasterCaptureMute));
+        }
+
+        if (sessionCountChanged)
+        {
+            OnPropertyChanged(nameof(HasActiveSessions));
+        }
+
+        if (renderRoutingChanged || captureRoutingChanged)
+        {
+            foreach (var sessionItem in ActiveSessions)
+            {
+                sessionItem.NotifyRoutingSelections();
+            }
         }
     }
 
     public AudioProfile SaveCurrentStateAsProfile(string profileName)
     {
         var state = _audioBackend.CaptureLiveState();
-        var currentConfig = _coordinator.Config;
-
         var trimmedName = string.IsNullOrWhiteSpace(profileName)
             ? "Captured Profile"
             : profileName.Trim();
-        var resolvedName = GenerateUniqueProfileName(currentConfig.Profiles, trimmedName);
 
-        var profile = new AudioProfile
+        AudioProfile? createdProfile = null;
+        _coordinator.UpdateConfig(current =>
         {
-            Id = Guid.NewGuid(),
-            Name = resolvedName,
-            DefaultRenderTarget = BuildDeviceRoleTarget(
-                state.DefaultRenderMultimediaId,
-                state.DefaultRenderCommunicationsId,
-                state.RenderDevices),
-            DefaultCaptureTarget = BuildDeviceRoleTarget(
-                state.DefaultCaptureMultimediaId,
-                state.DefaultCaptureCommunicationsId,
-                state.CaptureDevices),
-            MasterRenderVolume = state.MasterRenderVolume,
-            MasterRenderMute = state.MasterRenderMute,
-            MasterCaptureVolume = state.MasterCaptureVolume,
-            MasterCaptureMute = state.MasterCaptureMute,
-            AppDeviceRoutes = BuildAppDeviceRoutes(state),
-            AppVolumeRules = BuildAppVolumeRules(state)
-        };
+            var resolvedName = GenerateUniqueProfileName(current.Profiles, trimmedName);
+            createdProfile = new AudioProfile
+            {
+                Id = Guid.NewGuid(),
+                Name = resolvedName,
+                DefaultRenderTarget = BuildDeviceRoleTarget(
+                    state.DefaultRenderMultimediaId,
+                    state.DefaultRenderCommunicationsId,
+                    state.RenderDevices),
+                DefaultCaptureTarget = BuildDeviceRoleTarget(
+                    state.DefaultCaptureMultimediaId,
+                    state.DefaultCaptureCommunicationsId,
+                    state.CaptureDevices),
+                MasterRenderVolume = state.MasterRenderVolume,
+                MasterRenderMute = state.MasterRenderMute,
+                MasterCaptureVolume = state.MasterCaptureVolume,
+                MasterCaptureMute = state.MasterCaptureMute,
+                AppDeviceRoutes = BuildAppDeviceRoutes(state),
+                AppVolumeRules = BuildAppVolumeRules(state)
+            };
 
-        var updatedProfiles = currentConfig.Profiles.ToList();
-        updatedProfiles.Add(profile);
+            var updatedProfiles = current.Profiles.ToList();
+            updatedProfiles.Add(createdProfile);
 
-        var updatedConfig = new AppConfig(
-            updatedProfiles,
-            currentConfig.Rules.ToList(),
-            CloneSettings(currentConfig.Settings),
-            currentConfig.PendingRouteResets.ToList());
+            return new AppConfig(
+                updatedProfiles,
+                current.Rules.ToList(),
+                CloneSettings(current.Settings),
+                current.PendingRouteResets.ToList());
+        });
 
-        _coordinator.ReloadConfig(updatedConfig);
-        StatusMessage = $"Saved profile \"{profile.Name}\".";
-        _onProfilesChanged?.Invoke();
+        StatusMessage = $"Saved profile \"{createdProfile!.Name}\".";
+        _onProfileSaved?.Invoke(createdProfile);
 
-        return profile;
+        return createdProfile;
     }
 
     public void Dispose()
@@ -604,6 +719,7 @@ public sealed class LiveMixerViewModel : ObservableObject, IDisposable
         }
 
         _disposed = true;
+        _coordinator.ProfileSwitched -= OnProfileSwitched;
         _audioBackend.ExternalSessionVolumeChanged -= OnExternalSessionVolumeChanged;
         _audioBackend.ExternalMasterVolumeChanged -= OnExternalMasterVolumeChanged;
         _audioBackend.ExternalDefaultDeviceChanged -= OnExternalDefaultDeviceChanged;
@@ -612,13 +728,26 @@ public sealed class LiveMixerViewModel : ObservableObject, IDisposable
         _audioBackend.SessionStateChanged -= OnSessionStateChanged;
     }
 
-    private void ApplyDefaultDeviceAllRoles(string deviceId, string flowLabel)
+    private void ExecuteSaveCurrentStateAsProfileCommand()
+    {
+        try
+        {
+            SaveCurrentStateAsProfile(NewProfileName);
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Failed to save profile: {ex.Message}";
+        }
+    }
+
+    private void ApplyDefaultDeviceAllRoles(string deviceId, AudioFlow flow, string flowLabel)
     {
         try
         {
             _audioBackend.SetDefaultDevice(deviceId, AudioRole.Console);
             _audioBackend.SetDefaultDevice(deviceId, AudioRole.Multimedia);
             _audioBackend.SetDefaultDevice(deviceId, AudioRole.Communications);
+            _coordinator.NotifyManualDeviceOverride(flow);
         }
         catch (Exception ex)
         {
@@ -631,11 +760,91 @@ public sealed class LiveMixerViewModel : ObservableObject, IDisposable
         try
         {
             _audioBackend.SetMasterVolume(flow, volumePercent, mute);
+            _coordinator.NotifyManualMasterVolumeOverride(flow);
         }
         catch (Exception ex)
         {
             StatusMessage = $"Failed to update master {flow} volume: {ex.Message}";
         }
+    }
+
+    private static List<DeviceOptionItem> BuildRoutingOptions(IReadOnlyList<AudioDeviceInfo> activeDevices)
+    {
+        var options = new List<DeviceOptionItem>(activeDevices.Count + 1)
+        {
+            new(null, "System Default")
+        };
+
+        foreach (var device in activeDevices)
+        {
+            options.Add(new DeviceOptionItem(device.Id, device.FriendlyName));
+        }
+
+        return options;
+    }
+
+    private static bool ReconcileDevices(
+        ObservableCollection<AudioDeviceInfo> target,
+        IReadOnlyList<AudioDeviceInfo> incoming)
+    {
+        if (target.Count == incoming.Count)
+        {
+            var unchanged = true;
+            for (var i = 0; i < target.Count; i++)
+            {
+                if (!string.Equals(target[i].Id, incoming[i].Id, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(target[i].FriendlyName, incoming[i].FriendlyName, StringComparison.Ordinal))
+                {
+                    unchanged = false;
+                    break;
+                }
+            }
+
+            if (unchanged)
+            {
+                return false;
+            }
+        }
+
+        target.Clear();
+        foreach (var device in incoming)
+        {
+            target.Add(device);
+        }
+
+        return true;
+    }
+
+    private static bool ReconcileDeviceOptions(
+        ObservableCollection<DeviceOptionItem> target,
+        IReadOnlyList<DeviceOptionItem> incoming)
+    {
+        if (target.Count == incoming.Count)
+        {
+            var unchanged = true;
+            for (var i = 0; i < target.Count; i++)
+            {
+                if (!string.Equals(target[i].DeviceId, incoming[i].DeviceId, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(target[i].DisplayName, incoming[i].DisplayName, StringComparison.Ordinal))
+                {
+                    unchanged = false;
+                    break;
+                }
+            }
+
+            if (unchanged)
+            {
+                return false;
+            }
+        }
+
+        target.Clear();
+        foreach (var option in incoming)
+        {
+            target.Add(option);
+        }
+
+        return true;
     }
 
     private string? SafeGetDefaultDeviceId(AudioFlow flow, AudioRole role)
@@ -752,6 +961,8 @@ public sealed class LiveMixerViewModel : ObservableObject, IDisposable
             }
         });
     }
+
+    private void OnProfileSwitched(object? sender, ProfileSwitchedEventArgs e) => DispatchToUi(Refresh);
 
     private void OnDeviceTopologyChanged(object? sender, DeviceTopologyEventArgs e) => DispatchToUi(Refresh);
 

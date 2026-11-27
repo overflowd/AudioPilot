@@ -68,7 +68,7 @@ public partial class App : System.Windows.Application
                 _activityLog);
 
             _startupService = new StartupRegistryService();
-            _notificationService = new ToastNotificationService();
+            _notificationService = new ToastNotificationService(activityLog: _activityLog);
 
             _coordinator.ProfileSwitched += OnProfileSwitched;
             _coordinator.Start();
@@ -83,15 +83,15 @@ public partial class App : System.Windows.Application
                 _coordinator,
                 _activityLog,
                 _startupService,
-                () => _rulesViewModel?.RefreshFromCoordinator());
+                () => _rulesViewModel?.NotifyDefaultProfileChanged());
             var settingsView = new SettingsView(_settingsViewModel);
 
             _liveMixerViewModel = new LiveMixerViewModel(
                 _coordinator,
                 _audioBackend,
-                () =>
+                profile =>
                 {
-                    _rulesViewModel?.RefreshFromCoordinator();
+                    _rulesViewModel?.MergeCapturedProfile(profile);
                     _settingsViewModel?.RefreshFromCoordinator();
                 });
             var liveMixerView = new LiveMixerView(_liveMixerViewModel);

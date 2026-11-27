@@ -91,6 +91,24 @@ public sealed class ProfileExecutionEngine
         }
     }
 
+    public void ReapplyActiveProfile(
+        RuleDecision currentDecision,
+        AppConfig config,
+        IReadOnlySet<string> userOverriddenSessionKeys)
+    {
+        ArgumentNullException.ThrowIfNull(currentDecision);
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentNullException.ThrowIfNull(userOverriddenSessionKeys);
+
+        if (currentDecision.ProfileId is null)
+        {
+            return;
+        }
+
+        UnwindOutgoingAppState(config, userOverriddenSessionKeys);
+        ApplyTargetProfile(currentDecision, config, trackUnwindBaselines: true, trackSnapshotTouched: true);
+    }
+
     public void ApplyToLateStartingSession(
         AudioSessionInfo session,
         AudioProfile activeProfile,
