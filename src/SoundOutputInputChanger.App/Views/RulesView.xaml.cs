@@ -1,10 +1,7 @@
-using System.Globalization;
 using System.Windows;
-using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
 using SoundOutputInputChanger.App.ViewModels;
-using SoundOutputInputChanger.Core.Models;
 using SoundOutputInputChanger.Core.Services;
 using WpfButton = System.Windows.Controls.Button;
 using WpfCheckBox = System.Windows.Controls.CheckBox;
@@ -25,7 +22,7 @@ public partial class RulesView : WpfUserControl
 {
     private readonly RulesViewModel _viewModel;
     private WpfPoint _dragStartPoint;
-    private AutomationRule? _draggedRule;
+    private RuleListItemViewModel? _draggedRuleItem;
 
     public RulesView(RulesViewModel viewModel)
     {
@@ -36,7 +33,7 @@ public partial class RulesView : WpfUserControl
 
     private void OnRulesListPreviewMouseLeftButtonDown(object sender, WpfMouseButtonEventArgs e)
     {
-        _draggedRule = null;
+        _draggedRuleItem = null;
 
         if (e.OriginalSource is not DependencyObject source)
         {
@@ -52,12 +49,12 @@ public partial class RulesView : WpfUserControl
 
         _dragStartPoint = e.GetPosition(null);
         var item = FindAncestor<WpfListBoxItem>(source);
-        _draggedRule = item?.DataContext as AutomationRule;
+        _draggedRuleItem = item?.DataContext as RuleListItemViewModel;
     }
 
     private void OnRulesListPreviewMouseMove(object sender, WpfMouseEventArgs e)
     {
-        if (e.LeftButton != MouseButtonState.Pressed || _draggedRule is null)
+        if (e.LeftButton != MouseButtonState.Pressed || _draggedRuleItem is null)
         {
             return;
         }
@@ -68,16 +65,16 @@ public partial class RulesView : WpfUserControl
         if (Math.Abs(diff.X) > SystemParameters.MinimumHorizontalDragDistance ||
             Math.Abs(diff.Y) > SystemParameters.MinimumVerticalDragDistance)
         {
-            var ruleToDrag = _draggedRule;
-            _draggedRule = null;
-            var dragData = new WpfDataObject(typeof(AutomationRule), ruleToDrag);
+            var itemToDrag = _draggedRuleItem;
+            _draggedRuleItem = null;
+            var dragData = new WpfDataObject(typeof(RuleListItemViewModel), itemToDrag);
             WpfDragDrop.DoDragDrop(RulesListBox, dragData, WpfDragDropEffects.Move);
         }
     }
 
     private void OnRulesListDragOver(object sender, WpfDragEventArgs e)
     {
-        e.Effects = e.Data.GetDataPresent(typeof(AutomationRule))
+        e.Effects = e.Data.GetDataPresent(typeof(RuleListItemViewModel))
             ? WpfDragDropEffects.Move
             : WpfDragDropEffects.None;
         e.Handled = true;
@@ -85,29 +82,29 @@ public partial class RulesView : WpfUserControl
 
     private void OnRulesListDrop(object sender, WpfDragEventArgs e)
     {
-        if (!e.Data.GetDataPresent(typeof(AutomationRule)))
+        if (!e.Data.GetDataPresent(typeof(RuleListItemViewModel)))
         {
             return;
         }
 
-        if (e.Data.GetData(typeof(AutomationRule)) is not AutomationRule droppedRule)
+        if (e.Data.GetData(typeof(RuleListItemViewModel)) is not RuleListItemViewModel droppedItem)
         {
             return;
         }
 
-        var oldIndex = _viewModel.Rules.IndexOf(droppedRule);
+        var oldIndex = _viewModel.RuleItems.IndexOf(droppedItem);
         if (oldIndex < 0)
         {
             return;
         }
 
-        var targetItem = e.OriginalSource is DependencyObject source
+        var targetContainer = e.OriginalSource is DependencyObject source
             ? FindAncestor<WpfListBoxItem>(source)
             : null;
-        var targetRule = targetItem?.DataContext as AutomationRule;
-        var newIndex = targetRule is not null
-            ? _viewModel.Rules.IndexOf(targetRule)
-            : _viewModel.Rules.Count - 1;
+        var targetItem = targetContainer?.DataContext as RuleListItemViewModel;
+        var newIndex = targetItem is not null
+            ? _viewModel.RuleItems.IndexOf(targetItem)
+            : _viewModel.RuleItems.Count - 1;
 
         if (newIndex >= 0 && newIndex != oldIndex)
         {
@@ -115,11 +112,6 @@ public partial class RulesView : WpfUserControl
         }
 
         e.Handled = true;
-    }
-
-    private void OnRuleEnabledCheckBoxClick(object sender, RoutedEventArgs e)
-    {
-        _viewModel.NotifyRuleListChanged();
     }
 
     private void OnPickRunningAppForRuleClick(object sender, RoutedEventArgs e)
@@ -210,50 +202,5 @@ public partial class RulesView : WpfUserControl
         }
 
         return null;
-    }
-}
-
-public sealed class TriggerModeDisplayConverter : IValueConverter
-{
-    public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
-    {
-        return value is TriggerMode mode
-            ? mode switch
-            {
-                TriggerMode.ProcessRunning => "Process Running",
-                TriggerMode.ForegroundWindow => "Foreground Window",
-                TriggerMode.ActiveAudioSession => "Active Audio / Mic",
-                _ => mode.ToString()
-            }
-            : string.Empty;
-    }
-
-    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)
-    {
-        throw new NotSupportedException();
-    }
-}
-
-public sealed class RuleProfileNameConverter : IMultiValueConverter
-{
-    public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture)
-    {
-        if (values.Length >= 2 &&
-            values[0] is Guid profileId &&
-            values[1] is IEnumerable<AudioProfile> profiles)
-        {
-            var match = profiles.FirstOrDefault(p => p.Id == profileId);
-            if (match is not null)
-            {
-                return match.Name;
-            }
-        }
-
-        return "Unassigned";
-    }
-
-    public object[] ConvertBack(object value, Type[] targetTypes, object parameter, CultureInfo culture)
-    {
-        throw new NotSupportedException();
     }
 }

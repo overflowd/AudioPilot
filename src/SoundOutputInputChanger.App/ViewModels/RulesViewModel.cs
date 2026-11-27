@@ -1,5 +1,4 @@
 using System.Collections.ObjectModel;
-using System.Windows.Data;
 using SoundOutputInputChanger.Audio.Services;
 using SoundOutputInputChanger.Core.Engine;
 using SoundOutputInputChanger.Core.Models;
@@ -11,6 +10,86 @@ public sealed record EnumChoice<T>(T Value, string Label) where T : struct, Enum
 
 public sealed record DeviceRouteOption(string Key, string Label);
 
+public sealed class RuleListItemViewModel : ObservableObject
+{
+    private readonly Func<Guid, string> _resolveProfileName;
+    private readonly Action<RuleListItemViewModel> _onEnabledToggled;
+
+    public RuleListItemViewModel(
+        AutomationRule model,
+        Func<Guid, string> resolveProfileName,
+        Action<RuleListItemViewModel> onEnabledToggled)
+    {
+        Model = model ?? throw new ArgumentNullException(nameof(model));
+        _resolveProfileName = resolveProfileName ?? throw new ArgumentNullException(nameof(resolveProfileName));
+        _onEnabledToggled = onEnabledToggled ?? throw new ArgumentNullException(nameof(onEnabledToggled));
+    }
+
+    public AutomationRule Model { get; }
+
+    public string Name => Model.Name;
+
+    public string TargetExeName => Model.TargetExeName;
+
+    public TriggerMode TriggerMode => Model.TriggerMode;
+
+    public string TriggerModeLabel => Model.TriggerMode switch
+    {
+        TriggerMode.ProcessRunning => "Process Running",
+        TriggerMode.ForegroundWindow => "Foreground Window",
+        TriggerMode.ActiveAudioSession => "Active Audio / Mic",
+        _ => Model.TriggerMode.ToString()
+    };
+
+    public Guid ProfileId => Model.ProfileId;
+
+    public string ProfileName => _resolveProfileName(Model.ProfileId);
+
+    public bool Enabled
+    {
+        get => Model.Enabled;
+        set
+        {
+            if (Model.Enabled != value)
+            {
+                Model.Enabled = value;
+                OnPropertyChanged();
+                _onEnabledToggled(this);
+            }
+        }
+    }
+
+    public void NotifyUpdated()
+    {
+        OnPropertyChanged(nameof(Name));
+        OnPropertyChanged(nameof(TargetExeName));
+        OnPropertyChanged(nameof(TriggerMode));
+        OnPropertyChanged(nameof(TriggerModeLabel));
+        OnPropertyChanged(nameof(ProfileId));
+        OnPropertyChanged(nameof(ProfileName));
+        OnPropertyChanged(nameof(Enabled));
+    }
+}
+
+public sealed class ProfileListItemViewModel : ObservableObject
+{
+    public ProfileListItemViewModel(AudioProfile model)
+    {
+        Model = model ?? throw new ArgumentNullException(nameof(model));
+    }
+
+    public AudioProfile Model { get; }
+
+    public Guid Id => Model.Id;
+
+    public string Name => Model.Name;
+
+    public void NotifyUpdated()
+    {
+        OnPropertyChanged(nameof(Name));
+    }
+}
+
 public sealed class AppDeviceRouteItemViewModel : ObservableObject
 {
     public const string UnchangedKey = "";
@@ -19,6 +98,7 @@ public sealed class AppDeviceRouteItemViewModel : ObservableObject
     private readonly Action _onModified;
     private readonly Func<IReadOnlyList<AudioDeviceInfo>> _renderDevicesProvider;
     private readonly Func<IReadOnlyList<AudioDeviceInfo>> _captureDevicesProvider;
+    private bool _isRefreshingOptions;
 
     public AppDeviceRouteItemViewModel(
         AppDeviceRoute model,
@@ -68,6 +148,11 @@ public sealed class AppDeviceRouteItemViewModel : ObservableObject
         }
         set
         {
+            if (_isRefreshingOptions)
+            {
+                return;
+            }
+
             var key = value ?? UnchangedKey;
             if (string.Equals(SelectedRenderOptionKey, key, StringComparison.Ordinal))
             {
@@ -112,6 +197,11 @@ public sealed class AppDeviceRouteItemViewModel : ObservableObject
         }
         set
         {
+            if (_isRefreshingOptions)
+            {
+                return;
+            }
+
             var key = value ?? UnchangedKey;
             if (string.Equals(SelectedCaptureOptionKey, key, StringComparison.Ordinal))
             {
@@ -145,8 +235,17 @@ public sealed class AppDeviceRouteItemViewModel : ObservableObject
 
     public void RefreshDeviceOptions()
     {
-        PopulateOptions(RenderOptions, _renderDevicesProvider(), Model.RenderFallbackDevices.FirstOrDefault());
-        PopulateOptions(CaptureOptions, _captureDevicesProvider(), Model.CaptureFallbackDevices.FirstOrDefault());
+        _isRefreshingOptions = true;
+        try
+        {
+            PopulateOptions(RenderOptions, _renderDevicesProvider(), Model.RenderFallbackDevices.FirstOrDefault());
+            PopulateOptions(CaptureOptions, _captureDevicesProvider(), Model.CaptureFallbackDevices.FirstOrDefault());
+        }
+        finally
+        {
+            _isRefreshingOptions = false;
+        }
+
         OnPropertyChanged(nameof(SelectedRenderOptionKey));
         OnPropertyChanged(nameof(SelectedCaptureOptionKey));
     }
@@ -270,13 +369,16 @@ public sealed class RulesViewModel : ObservableObject
     private readonly Func<IReadOnlyList<ProcessMetadata>> _runningAppsProvider;
 
     private AutomationRule? _selectedRule;
+    private RuleListItemViewModel? _selectedRuleItem;
     private AudioProfile? _selectedProfile;
+    private ProfileListItemViewModel? _selectedProfileItem;
     private AudioDeviceInfo? _selectedRenderDeviceToAdd;
     private AudioDeviceInfo? _selectedCommRenderDeviceToAdd;
     private AudioDeviceInfo? _selectedCaptureDeviceToAdd;
     private AudioDeviceInfo? _selectedCommCaptureDeviceToAdd;
     private bool _hasUnsavedChanges;
     private string _saveStatusText = "All changes saved";
+    private bool _isReloading;
 
     public RulesViewModel(
         AutomationCoordinator coordinator,
@@ -387,7 +489,11 @@ public sealed class RulesViewModel : ObservableObject
 
     public ObservableCollection<AutomationRule> Rules { get; } = [];
 
+    public ObservableCollection<RuleListItemViewModel> RuleItems { get; } = [];
+
     public ObservableCollection<AudioProfile> Profiles { get; } = [];
+
+    public ObservableCollection<ProfileListItemViewModel> ProfileItems { get; } = [];
 
     public ObservableCollection<AudioDeviceInfo> AvailableRenderDevices { get; } = [];
 
@@ -420,9 +526,40 @@ public sealed class RulesViewModel : ObservableObject
         get => _selectedRule;
         set
         {
+            if (_isReloading)
+            {
+                return;
+            }
+
             if (SetProperty(ref _selectedRule, value))
             {
+                var matchingItem = value is null
+                    ? null
+                    : RuleItems.FirstOrDefault(i => ReferenceEquals(i.Model, value));
+                if (!ReferenceEquals(_selectedRuleItem, matchingItem))
+                {
+                    _selectedRuleItem = matchingItem;
+                    OnPropertyChanged(nameof(SelectedRuleItem));
+                }
+
                 OnSelectedRuleChanged();
+            }
+        }
+    }
+
+    public RuleListItemViewModel? SelectedRuleItem
+    {
+        get => _selectedRuleItem;
+        set
+        {
+            if (_isReloading)
+            {
+                return;
+            }
+
+            if (SetProperty(ref _selectedRuleItem, value))
+            {
+                SelectedRule = value?.Model;
             }
         }
     }
@@ -432,9 +569,40 @@ public sealed class RulesViewModel : ObservableObject
         get => _selectedProfile;
         set
         {
+            if (_isReloading)
+            {
+                return;
+            }
+
             if (SetProperty(ref _selectedProfile, value))
             {
+                var matchingItem = value is null
+                    ? null
+                    : ProfileItems.FirstOrDefault(i => ReferenceEquals(i.Model, value));
+                if (!ReferenceEquals(_selectedProfileItem, matchingItem))
+                {
+                    _selectedProfileItem = matchingItem;
+                    OnPropertyChanged(nameof(SelectedProfileItem));
+                }
+
                 OnSelectedProfileChanged();
+            }
+        }
+    }
+
+    public ProfileListItemViewModel? SelectedProfileItem
+    {
+        get => _selectedProfileItem;
+        set
+        {
+            if (_isReloading)
+            {
+                return;
+            }
+
+            if (SetProperty(ref _selectedProfileItem, value))
+            {
+                SelectedProfile = value?.Model;
             }
         }
     }
@@ -515,7 +683,7 @@ public sealed class RulesViewModel : ObservableObject
         get => SelectedRule?.Name ?? string.Empty;
         set
         {
-            if (SelectedRule is null)
+            if (_isReloading || SelectedRule is null)
             {
                 return;
             }
@@ -526,7 +694,7 @@ public sealed class RulesViewModel : ObservableObject
                 SelectedRule.Name = next;
                 OnPropertyChanged();
                 MarkDirty();
-                RefreshRulesListView();
+                SelectedRuleItem?.NotifyUpdated();
             }
         }
     }
@@ -536,7 +704,7 @@ public sealed class RulesViewModel : ObservableObject
         get => SelectedRule?.Enabled ?? false;
         set
         {
-            if (SelectedRule is null || SelectedRule.Enabled == value)
+            if (_isReloading || SelectedRule is null || SelectedRule.Enabled == value)
             {
                 return;
             }
@@ -544,7 +712,7 @@ public sealed class RulesViewModel : ObservableObject
             SelectedRule.Enabled = value;
             OnPropertyChanged();
             MarkDirty();
-            RefreshRulesListView();
+            SelectedRuleItem?.NotifyUpdated();
         }
     }
 
@@ -553,7 +721,7 @@ public sealed class RulesViewModel : ObservableObject
         get => SelectedRule?.TargetExeName ?? string.Empty;
         set
         {
-            if (SelectedRule is null)
+            if (_isReloading || SelectedRule is null)
             {
                 return;
             }
@@ -564,7 +732,7 @@ public sealed class RulesViewModel : ObservableObject
                 SelectedRule.TargetExeName = next;
                 OnPropertyChanged();
                 MarkDirty();
-                RefreshRulesListView();
+                SelectedRuleItem?.NotifyUpdated();
             }
         }
     }
@@ -574,7 +742,7 @@ public sealed class RulesViewModel : ObservableObject
         get => SelectedRule?.TriggerMode ?? TriggerMode.ProcessRunning;
         set
         {
-            if (SelectedRule is null || SelectedRule.TriggerMode == value)
+            if (_isReloading || SelectedRule is null || SelectedRule.TriggerMode == value)
             {
                 return;
             }
@@ -582,7 +750,7 @@ public sealed class RulesViewModel : ObservableObject
             SelectedRule.TriggerMode = value;
             OnPropertyChanged();
             MarkDirty();
-            RefreshRulesListView();
+            SelectedRuleItem?.NotifyUpdated();
         }
     }
 
@@ -591,7 +759,7 @@ public sealed class RulesViewModel : ObservableObject
         get => SelectedRule?.ProfileId ?? Guid.Empty;
         set
         {
-            if (SelectedRule is null || SelectedRule.ProfileId == value)
+            if (_isReloading || SelectedRule is null || SelectedRule.ProfileId == value)
             {
                 return;
             }
@@ -599,7 +767,7 @@ public sealed class RulesViewModel : ObservableObject
             SelectedRule.ProfileId = value;
             OnPropertyChanged();
             MarkDirty();
-            RefreshRulesListView();
+            SelectedRuleItem?.NotifyUpdated();
 
             var assignedProfile = Profiles.FirstOrDefault(p => p.Id == value);
             if (assignedProfile is not null)
@@ -615,7 +783,7 @@ public sealed class RulesViewModel : ObservableObject
         get => SelectedProfile?.Name ?? string.Empty;
         set
         {
-            if (SelectedProfile is null)
+            if (_isReloading || SelectedProfile is null)
             {
                 return;
             }
@@ -626,7 +794,8 @@ public sealed class RulesViewModel : ObservableObject
                 SelectedProfile.Name = next;
                 OnPropertyChanged();
                 MarkDirty();
-                RefreshProfilesAndRulesListViews();
+                SelectedProfileItem?.NotifyUpdated();
+                NotifyRuleItemsForProfile(SelectedProfile.Id);
             }
         }
     }
@@ -967,44 +1136,78 @@ public sealed class RulesViewModel : ObservableObject
 
     public void RefreshFromCoordinator()
     {
-        var previousRuleId = SelectedRule?.Id;
-        var previousProfileId = SelectedProfile?.Id;
+        var previousRuleId = _selectedRule?.Id;
+        var previousProfileId = _selectedProfile?.Id;
 
         var config = _coordinator.Config;
 
-        Profiles.Clear();
-        foreach (var profile in config.Profiles)
+        _isReloading = true;
+        try
         {
-            Profiles.Add(CloneProfile(profile));
+            _selectedRule = null;
+            _selectedRuleItem = null;
+            _selectedProfile = null;
+            _selectedProfileItem = null;
+
+            Profiles.Clear();
+            ProfileItems.Clear();
+            foreach (var profile in config.Profiles)
+            {
+                var cloned = CloneProfile(profile);
+                Profiles.Add(cloned);
+                ProfileItems.Add(new ProfileListItemViewModel(cloned));
+            }
+
+            Rules.Clear();
+            RuleItems.Clear();
+            var orderedRules = config.Rules
+                .OrderBy(r => r.PriorityOrder)
+                .ToList();
+
+            for (var i = 0; i < orderedRules.Count; i++)
+            {
+                var cloned = CloneRule(orderedRules[i]);
+                cloned.PriorityOrder = i;
+                Rules.Add(cloned);
+                RuleItems.Add(CreateRuleListItem(cloned));
+            }
         }
-
-        Rules.Clear();
-        var orderedRules = config.Rules
-            .OrderBy(r => r.PriorityOrder)
-            .ToList();
-
-        for (var i = 0; i < orderedRules.Count; i++)
+        finally
         {
-            var cloned = CloneRule(orderedRules[i]);
-            cloned.PriorityOrder = i;
-            Rules.Add(cloned);
+            _isReloading = false;
         }
-
-        _selectedRule = null;
-        _selectedProfile = null;
 
         var nextRule = previousRuleId is Guid rid
             ? Rules.FirstOrDefault(r => r.Id == rid)
             : Rules.FirstOrDefault();
 
-        SelectedRule = nextRule;
+        if (nextRule is not null)
+        {
+            SelectedRule = nextRule;
+        }
+        else
+        {
+            OnPropertyChanged(nameof(SelectedRule));
+            OnPropertyChanged(nameof(SelectedRuleItem));
+            OnSelectedRuleChanged();
+        }
 
         if (SelectedProfile is null)
         {
             var nextProfile = previousProfileId is Guid pid
                 ? Profiles.FirstOrDefault(p => p.Id == pid)
                 : Profiles.FirstOrDefault(p => p.Id == config.Settings.DefaultProfileId) ?? Profiles.FirstOrDefault();
-            SelectedProfile = nextProfile;
+
+            if (nextProfile is not null)
+            {
+                SelectedProfile = nextProfile;
+            }
+            else
+            {
+                OnPropertyChanged(nameof(SelectedProfile));
+                OnPropertyChanged(nameof(SelectedProfileItem));
+                OnSelectedProfileChanged();
+            }
         }
 
         HasUnsavedChanges = false;
@@ -1059,6 +1262,7 @@ public sealed class RulesViewModel : ObservableObject
 
         var moved = Rules[oldIndex];
         Rules.Move(oldIndex, newIndex);
+        RuleItems.Move(oldIndex, newIndex);
         ReindexRules();
 
         SelectedRule = moved;
@@ -1079,6 +1283,7 @@ public sealed class RulesViewModel : ObservableObject
             profileId: resolvedProfileId);
 
         Rules.Add(rule);
+        RuleItems.Add(CreateRuleListItem(rule));
         ReindexRules();
         SelectedRule = rule;
         MarkDirty();
@@ -1100,6 +1305,7 @@ public sealed class RulesViewModel : ObservableObject
         }
 
         Rules.RemoveAt(index);
+        RuleItems.RemoveAt(index);
         ReindexRules();
 
         SelectedRule = Rules.Count > 0
@@ -1123,6 +1329,7 @@ public sealed class RulesViewModel : ObservableObject
         };
 
         Profiles.Add(profile);
+        ProfileItems.Add(new ProfileListItemViewModel(profile));
         SelectedProfile = profile;
         MarkDirty();
         RaiseProfileCommandStates();
@@ -1137,34 +1344,64 @@ public sealed class RulesViewModel : ObservableObject
             return false;
         }
 
-        var profile = Profiles.FirstOrDefault(p => p.Id == profileId);
-        if (profile is null)
+        var profileIndex = -1;
+        for (var i = 0; i < Profiles.Count; i++)
+        {
+            if (Profiles[i].Id == profileId)
+            {
+                profileIndex = i;
+                break;
+            }
+        }
+
+        if (profileIndex < 0)
         {
             return false;
         }
 
-        Profiles.Remove(profile);
-
         var fallbackProfileId = Profiles.Any(p => p.Id == defaultProfileId)
             ? defaultProfileId
-            : Profiles.FirstOrDefault()?.Id ?? Guid.Empty;
+            : Profiles.FirstOrDefault(p => p.Id != profileId)?.Id ?? Guid.Empty;
 
-        foreach (var rule in Rules)
+        var wasSelectedProfile = SelectedProfile?.Id == profileId;
+
+        _isReloading = true;
+        try
         {
-            if (rule.ProfileId == profileId)
+            Profiles.RemoveAt(profileIndex);
+            ProfileItems.RemoveAt(profileIndex);
+
+            foreach (var rule in Rules)
             {
-                rule.ProfileId = fallbackProfileId;
+                if (rule.ProfileId == profileId)
+                {
+                    rule.ProfileId = fallbackProfileId;
+                }
+            }
+
+            if (wasSelectedProfile)
+            {
+                _selectedProfile = null;
+                _selectedProfileItem = null;
             }
         }
+        finally
+        {
+            _isReloading = false;
+        }
 
-        if (SelectedProfile?.Id == profileId)
+        if (wasSelectedProfile)
         {
             SelectedProfile = Profiles.FirstOrDefault(p => p.Id == fallbackProfileId) ?? Profiles.FirstOrDefault();
         }
 
+        foreach (var ruleItem in RuleItems)
+        {
+            ruleItem.NotifyUpdated();
+        }
+
         OnPropertyChanged(nameof(SelectedRuleProfileId));
         SaveChanges();
-        RefreshRulesListView();
         RaiseProfileCommandStates();
         return true;
     }
@@ -1225,19 +1462,62 @@ public sealed class RulesViewModel : ObservableObject
             volItem.NotifyModelNormalized();
         }
 
+        foreach (var profileItem in ProfileItems)
+        {
+            profileItem.NotifyUpdated();
+        }
+
+        foreach (var ruleItem in RuleItems)
+        {
+            ruleItem.NotifyUpdated();
+        }
+
         OnPropertyChanged(nameof(SelectedRuleName));
         OnPropertyChanged(nameof(SelectedRuleTargetExeName));
         OnPropertyChanged(nameof(SelectedProfileName));
 
         HasUnsavedChanges = false;
         SaveStatusText = "Changes saved & applied";
-        RefreshProfilesAndRulesListViews();
     }
 
     public void NotifyRuleListChanged()
     {
         MarkDirty();
-        RefreshRulesListView();
+        SelectedRuleItem?.NotifyUpdated();
+        OnPropertyChanged(nameof(SelectedRuleEnabled));
+    }
+
+    private RuleListItemViewModel CreateRuleListItem(AutomationRule rule)
+    {
+        return new RuleListItemViewModel(
+            rule,
+            ResolveProfileDisplayName,
+            OnRuleItemEnabledToggled);
+    }
+
+    private string ResolveProfileDisplayName(Guid profileId)
+    {
+        return Profiles.FirstOrDefault(p => p.Id == profileId)?.Name ?? "Unassigned";
+    }
+
+    private void OnRuleItemEnabledToggled(RuleListItemViewModel item)
+    {
+        MarkDirty();
+        if (ReferenceEquals(item.Model, SelectedRule))
+        {
+            OnPropertyChanged(nameof(SelectedRuleEnabled));
+        }
+    }
+
+    private void NotifyRuleItemsForProfile(Guid profileId)
+    {
+        foreach (var item in RuleItems)
+        {
+            if (item.ProfileId == profileId)
+            {
+                item.NotifyUpdated();
+            }
+        }
     }
 
     private void OnSelectedRuleChanged()
@@ -1664,27 +1944,6 @@ public sealed class RulesViewModel : ObservableObject
         RemoveCommCaptureFallbackCommand.RaiseCanExecuteChanged();
         MoveCommCaptureFallbackUpCommand.RaiseCanExecuteChanged();
         MoveCommCaptureFallbackDownCommand.RaiseCanExecuteChanged();
-    }
-
-    private void RefreshRulesListView()
-    {
-        if (System.Windows.Application.Current is null)
-        {
-            return;
-        }
-
-        CollectionViewSource.GetDefaultView(Rules)?.Refresh();
-    }
-
-    private void RefreshProfilesAndRulesListViews()
-    {
-        if (System.Windows.Application.Current is null)
-        {
-            return;
-        }
-
-        CollectionViewSource.GetDefaultView(Profiles)?.Refresh();
-        CollectionViewSource.GetDefaultView(Rules)?.Refresh();
     }
 
     private static AutomationRule CloneRule(AutomationRule source)

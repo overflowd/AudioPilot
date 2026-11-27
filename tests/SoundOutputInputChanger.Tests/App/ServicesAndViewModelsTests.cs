@@ -1,3 +1,4 @@
+using System.Collections.Specialized;
 using SoundOutputInputChanger.App.Services;
 using SoundOutputInputChanger.App.ViewModels;
 using SoundOutputInputChanger.Core.Engine;
@@ -387,5 +388,174 @@ public class ServicesAndViewModelsTests
         Assert.True(persistedProfile.WildcardDucking.Enabled);
         Assert.Equal(25, persistedProfile.WildcardDucking.VolumePercent);
         Assert.False(persistedProfile.WildcardDucking.Mute);
+    }
+
+    [Fact]
+    public void RulesViewModel_RefreshDevices_PreservesAppDeviceRoutesAndDoesNotMarkDirty()
+    {
+        var defaultProfile = new AudioProfile
+        {
+            Name = "Default",
+            AppDeviceRoutes =
+            [
+                new AppDeviceRoute
+                {
+                    ExeName = "spotify.exe",
+                    ResetRenderToSystemDefault = false,
+                    RenderFallbackDevices = [new DeviceFallbackEntry("dev-headset", "Headset")],
+                    ResetCaptureToSystemDefault = true
+                }
+            ]
+        };
+
+        var config = new AppConfig(
+            [defaultProfile],
+            [],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            []);
+
+        var backend = new FakeAudioBackend();
+        backend.AddDevice(new AudioDeviceInfo("dev-headset", "Headset", AudioFlow.Render, IsActive: true));
+        backend.AddDevice(new AudioDeviceInfo("dev-speakers", "Speakers", AudioFlow.Render, IsActive: true));
+        backend.AddDevice(new AudioDeviceInfo("dev-mic", "USB Mic", AudioFlow.Capture, IsActive: true));
+
+        var configStore = new InMemoryConfigStore(config);
+        var fgMonitor = new StubForegroundMonitor();
+        var procMonitor = new StubProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        var vm = new RulesViewModel(coordinator, backend);
+        var routeItem = Assert.Single(vm.AppRoutes);
+        Assert.Equal("dev-headset", routeItem.SelectedRenderOptionKey);
+        Assert.Equal(AppDeviceRouteItemViewModel.ResetToDefaultKey, routeItem.SelectedCaptureOptionKey);
+        Assert.False(vm.HasUnsavedChanges);
+
+        // Simulate WPF TwoWay ComboBox pushing null during ItemsSource CollectionChanged Reset.
+        routeItem.RenderOptions.CollectionChanged += (_, args) =>
+        {
+            if (args.Action == NotifyCollectionChangedAction.Reset)
+            {
+                routeItem.SelectedRenderOptionKey = null!;
+            }
+        };
+        routeItem.CaptureOptions.CollectionChanged += (_, args) =>
+        {
+            if (args.Action == NotifyCollectionChangedAction.Reset)
+            {
+                routeItem.SelectedCaptureOptionKey = null!;
+            }
+        };
+
+        vm.RefreshDevices();
+
+        Assert.Equal("dev-headset", routeItem.SelectedRenderOptionKey);
+        Assert.Single(routeItem.Model.RenderFallbackDevices);
+        Assert.Equal("dev-headset", routeItem.Model.RenderFallbackDevices[0].DeviceId);
+        Assert.False(routeItem.Model.ResetRenderToSystemDefault);
+        Assert.Equal(AppDeviceRouteItemViewModel.ResetToDefaultKey, routeItem.SelectedCaptureOptionKey);
+        Assert.True(routeItem.Model.ResetCaptureToSystemDefault);
+        Assert.False(vm.HasUnsavedChanges);
+    }
+
+    [Fact]
+    public void RulesViewModel_RefreshFromCoordinator_SuppressesSelectionChurnAndUpdatesWrappersInPlace()
+    {
+        var defaultProfile = new AudioProfile { Name = "Default" };
+        var gamingProfile = new AudioProfile { Name = "Gaming" };
+        var gameRule = new AutomationRule(
+            Guid.NewGuid(),
+            "Game",
+            true,
+            0,
+            "game.exe",
+            TriggerMode.ProcessRunning,
+            gamingProfile.Id);
+
+        var config = new AppConfig(
+            [defaultProfile, gamingProfile],
+            [gameRule],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            []);
+
+        var backend = new FakeAudioBackend();
+        var configStore = new InMemoryConfigStore(config);
+        var fgMonitor = new StubForegroundMonitor();
+        var procMonitor = new StubProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        var vm = new RulesViewModel(coordinator, backend);
+
+        // Simulate WPF TwoWay bindings clearing selections during Profiles/Rules Reset.
+        vm.ProfileItems.CollectionChanged += (_, args) =>
+        {
+            if (args.Action == NotifyCollectionChangedAction.Reset)
+            {
+                vm.SelectedProfileItem = null;
+                vm.SelectedRuleProfileId = Guid.Empty;
+            }
+        };
+        vm.RuleItems.CollectionChanged += (_, args) =>
+        {
+            if (args.Action == NotifyCollectionChangedAction.Reset)
+            {
+                vm.SelectedRuleItem = null;
+            }
+        };
+
+        vm.RefreshFromCoordinator();
+
+        Assert.NotNull(vm.SelectedRule);
+        Assert.Equal(gameRule.Id, vm.SelectedRule!.Id);
+        Assert.Equal(gamingProfile.Id, vm.SelectedRule.ProfileId);
+        Assert.NotNull(vm.SelectedProfile);
+        Assert.Equal(gamingProfile.Id, vm.SelectedProfile!.Id);
+        Assert.False(vm.HasUnsavedChanges);
+
+        // Editing rule & profile updates row wrappers in place without emitting CollectionChanged Reset.
+        var resetCount = 0;
+        vm.RuleItems.CollectionChanged += (_, args) =>
+        {
+            if (args.Action == NotifyCollectionChangedAction.Reset)
+            {
+                resetCount++;
+            }
+        };
+        vm.ProfileItems.CollectionChanged += (_, args) =>
+        {
+            if (args.Action == NotifyCollectionChangedAction.Reset)
+            {
+                resetCount++;
+            }
+        };
+
+        var ruleItem = Assert.Single(vm.RuleItems);
+        var notifiedProps = new List<string>();
+        ruleItem.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName is not null)
+            {
+                notifiedProps.Add(args.PropertyName);
+            }
+        };
+
+        vm.SelectedRuleName = "Cyberpunk";
+        vm.SelectedProfileName = "FPS Gaming";
+        ruleItem.Enabled = false;
+
+        Assert.Equal(0, resetCount);
+        Assert.Equal("Cyberpunk", ruleItem.Name);
+        Assert.Equal("FPS Gaming", ruleItem.ProfileName);
+        Assert.False(vm.SelectedRuleEnabled);
+        Assert.Contains(nameof(RuleListItemViewModel.Name), notifiedProps);
+        Assert.Contains(nameof(RuleListItemViewModel.ProfileName), notifiedProps);
+        Assert.Contains(nameof(RuleListItemViewModel.Enabled), notifiedProps);
     }
 }
