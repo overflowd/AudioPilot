@@ -40,6 +40,11 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
 
             if (SetProperty(ref _selectedNavIndex, value))
             {
+                if (value == 0)
+                {
+                    RulesViewModel?.RefreshDevices();
+                }
+
                 OnPropertyChanged(nameof(ActiveContent));
                 OnPropertyChanged(nameof(SelectedSectionTitle));
                 OnPropertyChanged(nameof(SelectedSectionDescription));
@@ -94,6 +99,8 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
     }
 
     public string PauseButtonText => IsPaused ? "Resume" : "Pause";
+
+    public RulesViewModel? RulesViewModel { get; set; }
 
     public object? RulesContent
     {

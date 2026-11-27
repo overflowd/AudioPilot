@@ -237,4 +237,155 @@ public class ServicesAndViewModelsTests
         var result = await activated.Task.WaitAsync(TimeSpan.FromSeconds(3));
         Assert.True(result);
     }
+
+    [Fact]
+    public void RulesViewModel_MoveRule_ReindexesPriorityOrderAndPersists()
+    {
+        var defaultProfile = new AudioProfile { Name = "Default" };
+        var ruleA = new AutomationRule(Guid.NewGuid(), "Rule A", true, 0, "a.exe", TriggerMode.ProcessRunning, defaultProfile.Id);
+        var ruleB = new AutomationRule(Guid.NewGuid(), "Rule B", true, 1, "b.exe", TriggerMode.ForegroundWindow, defaultProfile.Id);
+        var ruleC = new AutomationRule(Guid.NewGuid(), "Rule C", true, 2, "c.exe", TriggerMode.ActiveAudioSession, defaultProfile.Id);
+
+        var config = new AppConfig(
+            [defaultProfile],
+            [ruleA, ruleB, ruleC],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            []);
+
+        var backend = new FakeAudioBackend();
+        var configStore = new InMemoryConfigStore(config);
+        var fgMonitor = new StubForegroundMonitor();
+        var procMonitor = new StubProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        var vm = new RulesViewModel(coordinator, backend);
+
+        vm.MoveRule(2, 0);
+
+        Assert.Equal([ruleC.Id, ruleA.Id, ruleB.Id], vm.Rules.Select(r => r.Id).ToArray());
+        Assert.Equal([0, 1, 2], vm.Rules.Select(r => r.PriorityOrder).ToArray());
+
+        var persisted = configStore.Load();
+        var persistedOrdered = persisted.Rules.OrderBy(r => r.PriorityOrder).ToList();
+        Assert.Equal([ruleC.Id, ruleA.Id, ruleB.Id], persistedOrdered.Select(r => r.Id).ToArray());
+        Assert.Equal([0, 1, 2], persistedOrdered.Select(r => r.PriorityOrder).ToArray());
+    }
+
+    [Fact]
+    public void RulesViewModel_DeleteDefaultProfile_IsBlocked()
+    {
+        var defaultProfile = new AudioProfile { Name = "Default" };
+        var customProfile = new AudioProfile { Name = "Gaming" };
+
+        var config = new AppConfig(
+            [defaultProfile, customProfile],
+            [],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            []);
+
+        var backend = new FakeAudioBackend();
+        var configStore = new InMemoryConfigStore(config);
+        var fgMonitor = new StubForegroundMonitor();
+        var procMonitor = new StubProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        var vm = new RulesViewModel(coordinator, backend);
+
+        var deleted = vm.DeleteProfile(defaultProfile.Id);
+
+        Assert.False(deleted);
+        Assert.Contains(vm.Profiles, p => p.Id == defaultProfile.Id);
+        Assert.Contains(configStore.Load().Profiles, p => p.Id == defaultProfile.Id);
+    }
+
+    [Fact]
+    public void RulesViewModel_DeleteNonDefaultProfile_ReassignsRulesToDefaultProfile()
+    {
+        var defaultProfile = new AudioProfile { Name = "Default" };
+        var customProfile = new AudioProfile { Name = "Meeting" };
+        var zoomRule = new AutomationRule(
+            Guid.NewGuid(),
+            "Zoom",
+            true,
+            0,
+            "zoom.exe",
+            TriggerMode.ActiveAudioSession,
+            customProfile.Id);
+
+        var config = new AppConfig(
+            [defaultProfile, customProfile],
+            [zoomRule],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            []);
+
+        var backend = new FakeAudioBackend();
+        var configStore = new InMemoryConfigStore(config);
+        var fgMonitor = new StubForegroundMonitor();
+        var procMonitor = new StubProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        var vm = new RulesViewModel(coordinator, backend);
+
+        var deleted = vm.DeleteProfile(customProfile.Id);
+
+        Assert.True(deleted);
+        Assert.DoesNotContain(vm.Profiles, p => p.Id == customProfile.Id);
+        Assert.Equal(defaultProfile.Id, Assert.Single(vm.Rules).ProfileId);
+
+        var persisted = configStore.Load();
+        Assert.DoesNotContain(persisted.Profiles, p => p.Id == customProfile.Id);
+        Assert.Equal(defaultProfile.Id, Assert.Single(persisted.Rules).ProfileId);
+    }
+
+    [Fact]
+    public void RulesViewModel_AddAndSaveRule_NormalizesExeNameAndPersistsWildcardSlider()
+    {
+        var defaultProfile = new AudioProfile { Name = "Default" };
+        var config = new AppConfig(
+            [defaultProfile],
+            [],
+            new AppSettings { DefaultProfileId = defaultProfile.Id },
+            []);
+
+        var backend = new FakeAudioBackend();
+        var configStore = new InMemoryConfigStore(config);
+        var fgMonitor = new StubForegroundMonitor();
+        var procMonitor = new StubProcessMonitor();
+        var debounce = new FakeDebounceTimer();
+        var log = new InMemoryActivityLog();
+
+        using var coordinator = new AutomationCoordinator(configStore, backend, fgMonitor, procMonitor, debounce, log);
+        coordinator.Start();
+
+        var vm = new RulesViewModel(coordinator, backend);
+
+        var addedRule = vm.AddRule("Discord", @"C:\Tools\Discord.EXE", TriggerMode.ProcessRunning, defaultProfile.Id);
+        Assert.NotNull(vm.SelectedProfile);
+        vm.SelectedProfile!.WildcardDucking.Enabled = true;
+        vm.SelectedProfile.WildcardDucking.VolumePercent = 25;
+        vm.SelectedProfile.WildcardDucking.Mute = false;
+
+        vm.SaveChanges();
+
+        var persisted = configStore.Load();
+        var persistedRule = Assert.Single(persisted.Rules, r => r.Id == addedRule.Id);
+        Assert.Equal("discord.exe", persistedRule.TargetExeName);
+
+        var persistedProfile = Assert.Single(persisted.Profiles, p => p.Id == defaultProfile.Id);
+        Assert.True(persistedProfile.WildcardDucking.Enabled);
+        Assert.Equal(25, persistedProfile.WildcardDucking.VolumePercent);
+        Assert.False(persistedProfile.WildcardDucking.Mute);
+    }
 }

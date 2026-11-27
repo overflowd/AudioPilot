@@ -22,6 +22,7 @@ public partial class App : System.Windows.Application
     private IStartupService? _startupService;
     private INotificationService? _notificationService;
     private TrayIconService? _trayIconService;
+    private RulesViewModel? _rulesViewModel;
     private MainWindowViewModel? _mainWindowViewModel;
     private MainWindow? _mainWindow;
 
@@ -29,6 +30,7 @@ public partial class App : System.Windows.Application
     private bool _cleanedUp;
 
     internal IStartupService? StartupService => _startupService;
+    internal RulesViewModel? RulesViewModel => _rulesViewModel;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -67,7 +69,17 @@ public partial class App : System.Windows.Application
             _coordinator.ProfileSwitched += OnProfileSwitched;
             _coordinator.Start();
 
-            _mainWindowViewModel = new MainWindowViewModel(_coordinator);
+            _rulesViewModel = new RulesViewModel(
+                _coordinator,
+                _audioBackend,
+                () => _processResolver.GetRunningVisibleApps());
+            var rulesView = new RulesView(_rulesViewModel);
+
+            _mainWindowViewModel = new MainWindowViewModel(_coordinator)
+            {
+                RulesViewModel = _rulesViewModel,
+                RulesContent = rulesView
+            };
             _mainWindow = new MainWindow(
                 _mainWindowViewModel,
                 () => _coordinator.Config.Settings.MinimizeToTrayOnClose);
@@ -157,6 +169,7 @@ public partial class App : System.Windows.Application
 
         _mainWindowViewModel?.Dispose();
         _mainWindowViewModel = null;
+        _rulesViewModel = null;
 
         _trayIconService?.Dispose();
         _trayIconService = null;
