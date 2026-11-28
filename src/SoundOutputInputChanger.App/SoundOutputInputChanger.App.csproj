@@ -8,7 +8,15 @@
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <NoWarn>$(NoWarn);WPF0001</NoWarn>
+    <ApplicationIcon>Assets\AudioPilot.ico</ApplicationIcon>
+    <Product>AudioPilot</Product>
+    <AssemblyTitle>AudioPilot</AssemblyTitle>
+    <Description>Automatic Windows audio device switching, per-app endpoint routing, and volume profile manager.</Description>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\AudioPilot.ico" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\SoundOutputInputChanger.Core\SoundOutputInputChanger.Core.csproj" />

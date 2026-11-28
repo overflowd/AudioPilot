@@ -57,7 +57,7 @@ public sealed class TrayIconService : IDisposable
         _contextMenu.Items.Add(openWindowItem);
         _contextMenu.Items.Add(exitItem);
 
-        _ownedIcon = TryCreateProgrammaticAudioIcon();
+        _ownedIcon = TryLoadAppIcon() ?? TryCreateProgrammaticAudioIcon();
 
         _notifyIcon = new Forms.NotifyIcon
         {
@@ -79,7 +79,7 @@ public sealed class TrayIconService : IDisposable
         }
 
         var status = MainWindowViewModel.FormatStatusBadgeText(_coordinator);
-        var tooltip = $"SoundOutputInputChanger — {status}";
+        var tooltip = $"AudioPilot — {status}";
         if (tooltip.Length > MaxNotifyIconTooltipLength)
         {
             tooltip = tooltip[..(MaxNotifyIconTooltipLength - 3)] + "...";
@@ -166,6 +166,31 @@ public sealed class TrayIconService : IDisposable
                 item.Click += (_, _) => _coordinator.SetManualLock(profileId);
                 _switchProfileItem.DropDownItems.Add(item);
             }
+        }
+    }
+
+    private static Drawing.Icon? TryLoadAppIcon()
+    {
+        try
+        {
+            if (System.Windows.Application.Current is null)
+            {
+                return null;
+            }
+
+            var resourceInfo = System.Windows.Application.GetResourceStream(
+                new Uri("pack://application:,,,/Assets/AudioPilot.ico", UriKind.Absolute));
+            if (resourceInfo?.Stream is null)
+            {
+                return null;
+            }
+
+            using var stream = resourceInfo.Stream;
+            return new Drawing.Icon(stream, new Drawing.Size(32, 32));
+        }
+        catch
+        {
+            return null;
         }
     }
 

@@ -15,8 +15,8 @@ public interface INotificationService
 
 public sealed class ToastNotificationService : INotificationService
 {
-    private const string DefaultAppId = "SoundOutputInputChanger";
-    private const string DisplayName = "SoundOutputInputChanger";
+    private const string DefaultAppId = "AudioPilot";
+    private const string DisplayName = "AudioPilot";
     private const string ToastTag = "profile-switch";
     private const string ToastGroup = "soic";
 
