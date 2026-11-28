@@ -9,6 +9,7 @@
     <UseWindowsForms>true</UseWindowsForms>
     <NoWarn>$(NoWarn);WPF0001</NoWarn>
     <ApplicationIcon>Assets\AudioPilot.ico</ApplicationIcon>
+    <AssemblyName>AudioPilot</AssemblyName>
     <Product>AudioPilot</Product>
     <AssemblyTitle>AudioPilot</AssemblyTitle>
     <Description>Automatic Windows audio device switching, per-app endpoint routing, and volume profile manager.</Description>

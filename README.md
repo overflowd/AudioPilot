@@ -58,7 +58,7 @@ dotnet test SoundOutputInputChanger.sln
 dotnet build SoundOutputInputChanger.sln -c Release
 
 # Launch AudioPilot
-.\src\SoundOutputInputChanger.App\bin\Release\net9.0-windows10.0.19041.0\SoundOutputInputChanger.App.exe
+.\src\SoundOutputInputChanger.App\bin\Release\net9.0-windows10.0.19041.0\AudioPilot.exe
 ```
 
 Pass `--minimized` to start directly in the system tray. Configuration is stored atomically at:
