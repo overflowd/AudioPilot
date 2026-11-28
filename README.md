@@ -79,7 +79,7 @@ SoundOutputInputChanger.sln
 │   └── SoundOutputInputChanger.Tests/  # 97 xUnit unit, ViewModel, and read-only host COM smoke tests
 ├── assets/
 │   └── icon.png                        # Application icon
-└── docs/superpowers/                   # Design specification and implementation plan
+└── LICENSE                             # MIT License
 ```
 
 ## License

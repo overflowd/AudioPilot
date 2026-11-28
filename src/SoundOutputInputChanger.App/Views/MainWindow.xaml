@@ -9,12 +9,13 @@
         MinHeight="560"
         WindowStartupLocation="CenterScreen">
     <Window.Resources>
-        <Style x:Key="SidebarNavButtonStyle" TargetType="Button">
+        <Style x:Key="SidebarNavButtonStyle" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
             <Setter Property="HorizontalContentAlignment" Value="Left" />
             <Setter Property="Padding" Value="14,10" />
             <Setter Property="Margin" Value="0,0,0,6" />
             <Setter Property="FontSize" Value="14" />
             <Setter Property="FontWeight" Value="Medium" />
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
             <Setter Property="Background" Value="Transparent" />
             <Setter Property="BorderThickness" Value="0" />
             <Setter Property="Cursor" Value="Hand" />
@@ -40,7 +41,8 @@
                                 <ContentPresenter Grid.Column="1"
                                                   Margin="8,0,0,0"
                                                   VerticalAlignment="Center"
-                                                  HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" />
+                                                  HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                                  TextElement.Foreground="{TemplateBinding Foreground}" />
                             </Grid>
                         </Border>
                         <ControlTemplate.Triggers>
